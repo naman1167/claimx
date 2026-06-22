@@ -1,0 +1,64 @@
+###############################################################################
+# Vault Agent Sidecar Annotations
+#
+# Add these annotations to the ClaimX backend Deployment pod template.
+# The Vault Agent Injector (mutating webhook) intercepts pod creation,
+# adds a Vault Agent sidecar that authenticates with Vault using the
+# pod's Kubernetes service account token, retrieves secrets, and writes
+# them as files (or env vars via template) before the main container starts.
+#
+# This completely eliminates Kubernetes Secrets for sensitive values.
+# The backend reads credentials from /vault/secrets/ files at startup.
+###############################################################################
+
+# Add to kubernetes/base/backend-deployment.yaml under
+# spec.template.metadata.annotations:
+
+annotations:
+  # Enable Vault Agent injection
+  vault.hashicorp.com/agent-inject: "true"
+
+  # Vault role matching the K8s SA → Vault policy binding
+  vault.hashicorp.com/role: "claimx-backend"
+
+  # Vault server address (adjust if Vault is in a different namespace)
+  vault.hashicorp.com/address: "http://vault.vault.svc.cluster.local:8200"
+
+  # ── Database URL ──────────────────────────────────────────────────────────
+  # Writes /vault/secrets/database-url containing the DATABASE_URL
+  vault.hashicorp.com/agent-inject-secret-database-url: "database/creds/claimx-backend-role"
+  vault.hashicorp.com/agent-inject-template-database-url: |
+    {{- with secret "database/creds/claimx-backend-role" -}}
+    postgresql+asyncpg://{{ .Data.username }}:{{ .Data.password }}@REPLACE_RDS_ENDPOINT:5432/claimx_db
+    {{- end }}
+
+  # ── App Secrets ───────────────────────────────────────────────────────────
+  # Writes /vault/secrets/app.env — sourced by entrypoint script
+  vault.hashicorp.com/agent-inject-secret-app-env: "secret/data/claimx/production/app"
+  vault.hashicorp.com/agent-inject-template-app-env: |
+    {{- with secret "secret/data/claimx/production/app" -}}
+    export SECRET_KEY="{{ .Data.data.SECRET_KEY }}"
+    export ACCESS_TOKEN_EXPIRE_MINUTES="{{ .Data.data.ACCESS_TOKEN_EXPIRE_MINUTES }}"
+    export REFRESH_TOKEN_EXPIRE_DAYS="{{ .Data.data.REFRESH_TOKEN_EXPIRE_DAYS }}"
+    export ALGORITHM="{{ .Data.data.ALGORITHM }}"
+    {{- end }}
+
+  # ── Admin Bootstrap ───────────────────────────────────────────────────────
+  vault.hashicorp.com/agent-inject-secret-admin-env: "secret/data/claimx/production/admin"
+  vault.hashicorp.com/agent-inject-template-admin-env: |
+    {{- with secret "secret/data/claimx/production/admin" -}}
+    export ADMIN_EMAIL="{{ .Data.data.ADMIN_EMAIL }}"
+    export ADMIN_PASSWORD="{{ .Data.data.ADMIN_PASSWORD }}"
+    export ADMIN_FIRST_NAME="{{ .Data.data.ADMIN_FIRST_NAME }}"
+    export ADMIN_LAST_NAME="{{ .Data.data.ADMIN_LAST_NAME }}"
+    {{- end }}
+
+  # Renew dynamic credentials before they expire (keep connection alive)
+  vault.hashicorp.com/agent-run-as-user: "1001"
+  vault.hashicorp.com/agent-pre-populate-only: "false"
+
+  # Resource limits for the Vault Agent sidecar
+  vault.hashicorp.com/agent-limits-cpu: "100m"
+  vault.hashicorp.com/agent-limits-mem: "128Mi"
+  vault.hashicorp.com/agent-requests-cpu: "50m"
+  vault.hashicorp.com/agent-requests-mem: "64Mi"

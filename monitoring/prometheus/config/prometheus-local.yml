@@ -1,0 +1,46 @@
+# ClaimX — Local Prometheus Config (Docker Compose)
+# Scrapes the local backend /health endpoint
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+
+  external_labels:
+    cluster: claimx-local
+    environment: development
+
+rule_files:
+  - /etc/prometheus/rules/*.yaml
+
+scrape_configs:
+
+  # ── Prometheus self-monitoring ─────────────────────────────────────────────
+  - job_name: prometheus
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # ── ClaimX Backend ─────────────────────────────────────────────────────────
+  - job_name: claimx-backend
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['claimx-backend:8000']
+        labels:
+          app: claimx-backend
+          component: api
+
+  # ── ClaimX Backend - Health Ready ──────────────────────────────────────────
+  - job_name: claimx-backend-ready
+    metrics_path: /health/ready
+    static_configs:
+      - targets: ['claimx-backend:8000']
+        labels:
+          app: claimx-backend
+          component: readiness
+
+  # ── Docker Host Metrics (if available) ─────────────────────────────────────
+  - job_name: docker
+    static_configs:
+      - targets: ['host.docker.internal:9323']
+        labels:
+          component: docker-engine

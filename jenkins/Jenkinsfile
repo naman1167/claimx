@@ -1,0 +1,807 @@
+#!/usr/bin/env groovy
+///////////////////////////////////////////////////////////////////////////////
+// ClaimX — Production Jenkins Pipeline
+//
+// Architecture:
+//   This pipeline uses a Declarative + Scripted hybrid model.
+//   Shared library functions (in jenkins/shared-library/vars/) handle
+//   reusable logic so the Jenkinsfile stays readable.
+//
+// Environment Promotion:
+//   Feature Branch → staging deploy (auto)
+//   main branch    → production deploy (requires manual approval gate)
+//
+// Build Versioning:
+//   Every build tagged: <git-sha>-<build-number>
+//   Semantic versions: set via git tag (v1.2.3 → image tag v1.2.3)
+//
+// Parallel Strategy:
+//   - Backend and Frontend builds run in parallel after checkout
+//   - Security scans (Trivy + Gitleaks) run in parallel
+//   - Unit tests for backend + frontend linting run in parallel
+//
+// Rollback:
+//   If deployment verification fails, automatic rollback is triggered
+//   via kubectl rollout undo with Slack notification to on-call channel.
+///////////////////////////////////////////////////////////////////////////////
+
+@Library('claimx-shared-library') _
+
+// ── Pipeline Configuration ────────────────────────────────────────────────────
+def config = [
+    projectName  : 'claimx',
+    gitCredId    : 'github-credentials',
+    awsCredId    : 'aws-credentials',
+    awsRegion    : 'ap-south-1',
+    ecrRegistry  : "${AWS_ACCOUNT_ID}.dkr.ecr.ap-south-1.amazonaws.com",
+    namespace    : 'claimx',
+    slackChannel : '#claimx-deployments',
+    prodApprovers: 'platform-team,devops-lead',
+]
+
+pipeline {
+
+    agent {
+        kubernetes {
+            label "claimx-build-${BUILD_NUMBER}"
+            defaultContainer 'build'
+            yaml libraryResource('pod-templates/build-pod.yaml')
+        }
+    }
+
+    // ── Options ─────────────────────────────────────────────────────────────
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '10'))
+        timeout(time: 45, unit: 'MINUTES')
+        timestamps()
+        ansiColor('xterm')
+        disableConcurrentBuilds(abortPrevious: true)  // cancel older builds on same branch
+        skipStagesAfterUnstable()
+    }
+
+    // ── Parameters ───────────────────────────────────────────────────────────
+    parameters {
+        choice(
+            name: 'DEPLOY_ENV',
+            choices: ['auto', 'staging', 'production', 'skip'],
+            description: 'Target deployment environment. "auto" resolves from branch.'
+        )
+        booleanParam(
+            name: 'FORCE_DEPLOY',
+            defaultValue: false,
+            description: 'Skip all approval gates — use only for hotfixes'
+        )
+        booleanParam(
+            name: 'RUN_SECURITY_SCAN',
+            defaultValue: true,
+            description: 'Run Trivy + Gitleaks security scans'
+        )
+        string(
+            name: 'IMAGE_TAG_OVERRIDE',
+            defaultValue: '',
+            description: 'Override image tag (leave empty to use git-sha)'
+        )
+    }
+
+    // ── Environment ──────────────────────────────────────────────────────────
+    environment {
+        // Resolved at runtime — git rev-parse is more reliable than GIT_COMMIT
+        GIT_SHA          = sh(script: 'git rev-parse --short=8 HEAD', returnStdout: true).trim()
+        IMAGE_TAG        = params.IMAGE_TAG_OVERRIDE ?: "${GIT_SHA}-${BUILD_NUMBER}"
+        DEPLOY_ENV       = resolveDeployEnv(params.DEPLOY_ENV, env.BRANCH_NAME)
+        ECR_REGISTRY     = "${config.ecrRegistry}"
+        BACKEND_IMAGE    = "${config.ecrRegistry}/${config.projectName}-${DEPLOY_ENV}/backend"
+        FRONTEND_IMAGE   = "${config.ecrRegistry}/${config.projectName}-${DEPLOY_ENV}/frontend"
+
+        // Injected from Jenkins credentials store
+        AWS_CREDENTIALS  = credentials("${config.awsCredId}")
+        SLACK_TOKEN      = credentials('slack-token')
+        SONAR_TOKEN      = credentials('sonarqube-token')
+    }
+
+    stages {
+
+        // ── Stage 1: Checkout ────────────────────────────────────────────────
+        stage('Checkout') {
+            steps {
+                script {
+                    claimxNotify.started(config.slackChannel, IMAGE_TAG)
+                }
+
+                checkout scm
+
+                script {
+                    // Determine if this is a semantic version tag
+                    def gitTag = sh(script: 'git tag --points-at HEAD', returnStdout: true).trim()
+                    if (gitTag ==~ /v\d+\.\d+\.\d+/) {
+                        env.IMAGE_TAG = gitTag
+                        env.IS_RELEASE = 'true'
+                        echo "Release build detected: ${gitTag}"
+                    }
+
+                    echo """
+                    ╔══════════════════════════════════════╗
+                    ║  ClaimX CI/CD Pipeline               ║
+                    ║  Branch:  ${BRANCH_NAME}             ║
+                    ║  Commit:  ${GIT_SHA}                 ║
+                    ║  Tag:     ${IMAGE_TAG}               ║
+                    ║  Env:     ${DEPLOY_ENV}              ║
+                    ╚══════════════════════════════════════╝
+                    """
+                }
+            }
+        }
+
+        // ── Stage 2: Parallel Security Pre-checks ────────────────────────────
+        // Run secret detection and dependency audits BEFORE building anything.
+        // A leaked secret in the codebase must block the entire pipeline.
+        stage('Security Pre-checks') {
+            when {
+                expression { params.RUN_SECURITY_SCAN }
+            }
+            parallel {
+
+                stage('Secret Detection (Gitleaks)') {
+                    steps {
+                        container('gitleaks') {
+                            sh '''
+                                gitleaks detect \
+                                    --source=. \
+                                    --report-format=json \
+                                    --report-path=gitleaks-report.json \
+                                    --redact \
+                                    --exit-code=1 \
+                                    || true
+
+                                # Fail build if secrets found
+                                if [ -s gitleaks-report.json ] && [ "$(cat gitleaks-report.json)" != "null" ]; then
+                                    echo "ERROR: Secrets detected in codebase!"
+                                    cat gitleaks-report.json
+                                    exit 1
+                                fi
+                                echo "No secrets detected."
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            archiveArtifacts artifacts: 'gitleaks-report.json', allowEmptyArchive: true
+                        }
+                    }
+                }
+
+                stage('Python Dependency Audit') {
+                    steps {
+                        container('build') {
+                            dir('backend') {
+                                sh '''
+                                    pip install pip-audit --quiet
+                                    pip-audit \
+                                        --requirement requirements.txt \
+                                        --format json \
+                                        --output pip-audit-report.json \
+                                        --vulnerability-service osv \
+                                        || true
+
+                                    # Fail on CRITICAL vulnerabilities
+                                    CRITICAL=$(python3 -c "
+import json, sys
+with open('pip-audit-report.json') as f:
+    data = json.load(f)
+vulns = [v for d in data.get('dependencies', []) for v in d.get('vulns', []) if v.get('fix_versions')]
+critical = [v for v in vulns if 'CRITICAL' in str(v.get('aliases', []))]
+print(len(critical))
+")
+                                    if [ "$CRITICAL" -gt 0 ]; then
+                                        echo "ERROR: $CRITICAL CRITICAL Python dependency vulnerabilities found!"
+                                        exit 1
+                                    fi
+                                    echo "Python dependency audit passed."
+                                '''
+                            }
+                        }
+                    }
+                    post {
+                        always {
+                            archiveArtifacts artifacts: 'backend/pip-audit-report.json', allowEmptyArchive: true
+                        }
+                    }
+                }
+
+                stage('Node Dependency Audit') {
+                    steps {
+                        container('node') {
+                            dir('frontend') {
+                                sh '''
+                                    npm audit --json > npm-audit-report.json 2>&1 || true
+
+                                    # Fail on CRITICAL severity
+                                    CRITICAL=$(node -e "
+const r = require('./npm-audit-report.json');
+const vulns = r.vulnerabilities || {};
+const criticals = Object.values(vulns).filter(v => v.severity === 'critical');
+console.log(criticals.length);
+")
+                                    if [ "$CRITICAL" -gt 0 ]; then
+                                        echo "ERROR: $CRITICAL CRITICAL npm vulnerabilities found!"
+                                        npm audit --audit-level=critical
+                                        exit 1
+                                    fi
+                                    echo "npm audit passed."
+                                '''
+                            }
+                        }
+                    }
+                    post {
+                        always {
+                            archiveArtifacts artifacts: 'frontend/npm-audit-report.json', allowEmptyArchive: true
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 3: Parallel Build & Test ────────────────────────────────────
+        stage('Build & Test') {
+            parallel {
+
+                stage('Backend: Test + Lint') {
+                    stages {
+
+                        stage('Backend: Install Dependencies') {
+                            steps {
+                                container('build') {
+                                    dir('backend') {
+                                        sh '''
+                                            python -m pip install --upgrade pip --quiet
+                                            pip install -r requirements.txt --quiet
+                                            pip install pytest pytest-asyncio pytest-cov httpx ruff bandit --quiet
+                                        '''
+                                    }
+                                }
+                            }
+                        }
+
+                        stage('Backend: Lint (Ruff)') {
+                            steps {
+                                container('build') {
+                                    dir('backend') {
+                                        sh '''
+                                            ruff check app/ --output-format=github --statistics
+                                            ruff format app/ --check
+                                        '''
+                                    }
+                                }
+                            }
+                        }
+
+                        stage('Backend: SAST (Bandit)') {
+                            steps {
+                                container('build') {
+                                    dir('backend') {
+                                        sh '''
+                                            bandit -r app/ \
+                                                -f json \
+                                                -o bandit-report.json \
+                                                --severity-level high \
+                                                --confidence-level high \
+                                                -x app/tests/ \
+                                                || true
+
+                                            # Fail on HIGH severity issues
+                                            HIGH=$(python3 -c "
+import json
+with open('bandit-report.json') as f:
+    d = json.load(f)
+issues = [i for i in d.get('results', []) if i['issue_severity'] == 'HIGH']
+print(len(issues))
+")
+                                            if [ "$HIGH" -gt 0 ]; then
+                                                echo "ERROR: $HIGH HIGH severity SAST findings!"
+                                                cat bandit-report.json
+                                                exit 1
+                                            fi
+                                        '''
+                                    }
+                                }
+                            }
+                            post {
+                                always {
+                                    archiveArtifacts artifacts: 'backend/bandit-report.json', allowEmptyArchive: true
+                                }
+                            }
+                        }
+
+                        stage('Backend: Unit Tests') {
+                            steps {
+                                container('build') {
+                                    dir('backend') {
+                                        sh '''
+                                            python -m pytest app/tests/ \
+                                                -v \
+                                                --asyncio-mode=auto \
+                                                --cov=app \
+                                                --cov-report=xml:coverage.xml \
+                                                --cov-report=html:coverage-html \
+                                                --cov-fail-under=70 \
+                                                --junit-xml=test-results.xml \
+                                                --tb=short \
+                                                -x
+                                        '''
+                                    }
+                                }
+                            }
+                            post {
+                                always {
+                                    junit testResults: 'backend/test-results.xml', allowEmptyResults: true
+                                    publishCoverage adapters: [coberturaAdapter('backend/coverage.xml')], sourceFileResolver: sourceFiles('NEVER_STORE')
+                                }
+                            }
+                        }
+                    }
+                }
+
+                stage('Frontend: Test + Lint') {
+                    stages {
+
+                        stage('Frontend: Install Dependencies') {
+                            steps {
+                                container('node') {
+                                    dir('frontend') {
+                                        sh 'npm ci --prefer-offline'
+                                    }
+                                }
+                            }
+                        }
+
+                        stage('Frontend: Lint (ESLint)') {
+                            steps {
+                                container('node') {
+                                    dir('frontend') {
+                                        sh '''
+                                            npx eslint src/ \
+                                                --ext .jsx,.js \
+                                                --format junit \
+                                                --output-file eslint-results.xml \
+                                                --max-warnings=0
+                                        '''
+                                    }
+                                }
+                            }
+                            post {
+                                always {
+                                    junit testResults: 'frontend/eslint-results.xml', allowEmptyResults: true
+                                }
+                            }
+                        }
+
+                        stage('Frontend: Build') {
+                            steps {
+                                container('node') {
+                                    dir('frontend') {
+                                        sh '''
+                                            VITE_API_URL=/api/v1 \
+                                            VITE_BUILD_VERSION="${IMAGE_TAG}" \
+                                            npm run build
+
+                                            # Verify build output
+                                            ls -la dist/
+                                            test -f dist/index.html || (echo "ERROR: index.html not found in dist/" && exit 1)
+                                        '''
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 4: Docker Build ─────────────────────────────────────────────
+        // Build both images with multi-platform support (linux/amd64 for EKS).
+        // Build args inject the commit SHA into the image metadata.
+        stage('Docker Build') {
+            parallel {
+
+                stage('Build Backend Image') {
+                    steps {
+                        container('dind') {
+                            sh '''
+                                docker build \
+                                    --platform linux/amd64 \
+                                    --target runtime \
+                                    --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                                    --build-arg VCS_REF="${GIT_SHA}" \
+                                    --build-arg VERSION="${IMAGE_TAG}" \
+                                    --label "org.opencontainers.image.revision=${GIT_SHA}" \
+                                    --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                                    --label "org.opencontainers.image.version=${IMAGE_TAG}" \
+                                    --cache-from "${BACKEND_IMAGE}:latest" \
+                                    -t "${BACKEND_IMAGE}:${IMAGE_TAG}" \
+                                    -t "${BACKEND_IMAGE}:latest" \
+                                    backend/
+
+                                echo "Backend image built: ${BACKEND_IMAGE}:${IMAGE_TAG}"
+                                docker images "${BACKEND_IMAGE}"
+                            '''
+                        }
+                    }
+                }
+
+                stage('Build Frontend Image') {
+                    steps {
+                        container('dind') {
+                            sh '''
+                                docker build \
+                                    --platform linux/amd64 \
+                                    --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                                    --build-arg VCS_REF="${GIT_SHA}" \
+                                    --build-arg VERSION="${IMAGE_TAG}" \
+                                    --build-arg VITE_API_URL="/api/v1" \
+                                    --build-arg VITE_BUILD_VERSION="${IMAGE_TAG}" \
+                                    --label "org.opencontainers.image.revision=${GIT_SHA}" \
+                                    --cache-from "${FRONTEND_IMAGE}:latest" \
+                                    -t "${FRONTEND_IMAGE}:${IMAGE_TAG}" \
+                                    -t "${FRONTEND_IMAGE}:latest" \
+                                    frontend/
+
+                                echo "Frontend image built: ${FRONTEND_IMAGE}:${IMAGE_TAG}"
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 5: Container Security Scanning ──────────────────────────────
+        // Trivy scans both images for OS and library CVEs.
+        // Pipeline fails if CRITICAL vulnerabilities are found in the final image.
+        // HIGH vulnerabilities generate a warning (non-blocking) — tune per policy.
+        stage('Container Security Scan') {
+            when {
+                expression { params.RUN_SECURITY_SCAN }
+            }
+            parallel {
+
+                stage('Scan Backend Image') {
+                    steps {
+                        container('trivy') {
+                            sh '''
+                                trivy image \
+                                    --exit-code 1 \
+                                    --severity CRITICAL \
+                                    --ignore-unfixed \
+                                    --format json \
+                                    --output trivy-backend-report.json \
+                                    --timeout 10m \
+                                    "${BACKEND_IMAGE}:${IMAGE_TAG}"
+
+                                # Generate human-readable summary
+                                trivy image \
+                                    --severity CRITICAL,HIGH \
+                                    --ignore-unfixed \
+                                    "${BACKEND_IMAGE}:${IMAGE_TAG}" \
+                                    > trivy-backend-summary.txt 2>&1 || true
+
+                                echo "Backend image scan complete. Report saved."
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            archiveArtifacts artifacts: 'trivy-backend-*.json,trivy-backend-*.txt', allowEmptyArchive: true
+                        }
+                    }
+                }
+
+                stage('Scan Frontend Image') {
+                    steps {
+                        container('trivy') {
+                            sh '''
+                                trivy image \
+                                    --exit-code 1 \
+                                    --severity CRITICAL \
+                                    --ignore-unfixed \
+                                    --format json \
+                                    --output trivy-frontend-report.json \
+                                    --timeout 10m \
+                                    "${FRONTEND_IMAGE}:${IMAGE_TAG}"
+
+                                trivy image \
+                                    --severity CRITICAL,HIGH \
+                                    --ignore-unfixed \
+                                    "${FRONTEND_IMAGE}:${IMAGE_TAG}" \
+                                    > trivy-frontend-summary.txt 2>&1 || true
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            archiveArtifacts artifacts: 'trivy-frontend-*.json,trivy-frontend-*.txt', allowEmptyArchive: true
+                        }
+                    }
+                }
+
+                stage('Kubernetes Manifest Scan') {
+                    steps {
+                        container('trivy') {
+                            sh '''
+                                # Scan K8s manifests for misconfigurations
+                                trivy config \
+                                    --exit-code 0 \
+                                    --severity HIGH,CRITICAL \
+                                    --format json \
+                                    --output trivy-k8s-config-report.json \
+                                    kubernetes/
+
+                                echo "Kubernetes manifest scan complete."
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            archiveArtifacts artifacts: 'trivy-k8s-config-report.json', allowEmptyArchive: true
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 6: Push to ECR ──────────────────────────────────────────────
+        stage('Push to ECR') {
+            steps {
+                container('dind') {
+                    withAWS(credentials: config.awsCredId, region: config.awsRegion) {
+                        sh '''
+                            # Authenticate with ECR
+                            aws ecr get-login-password --region "${AWS_REGION:-ap-south-1}" \
+                                | docker login \
+                                    --username AWS \
+                                    --password-stdin \
+                                    "${ECR_REGISTRY}"
+
+                            # Push backend
+                            docker push "${BACKEND_IMAGE}:${IMAGE_TAG}"
+                            docker push "${BACKEND_IMAGE}:latest"
+
+                            # Push frontend
+                            docker push "${FRONTEND_IMAGE}:${IMAGE_TAG}"
+                            docker push "${FRONTEND_IMAGE}:latest"
+
+                            echo "Images pushed to ECR:"
+                            echo "  Backend:  ${BACKEND_IMAGE}:${IMAGE_TAG}"
+                            echo "  Frontend: ${FRONTEND_IMAGE}:${IMAGE_TAG}"
+
+                            # Tag as environment-specific (for immutable rollback)
+                            aws ecr put-image \
+                                --repository-name "${PROJECT_NAME:-claimx}-${DEPLOY_ENV}/backend" \
+                                --image-tag "${DEPLOY_ENV}-${IMAGE_TAG}" \
+                                --image-manifest "$(aws ecr batch-get-image \
+                                    --repository-name "${PROJECT_NAME:-claimx}-${DEPLOY_ENV}/backend" \
+                                    --image-ids imageTag="${IMAGE_TAG}" \
+                                    --query 'images[].imageManifest' \
+                                    --output text)" \
+                                2>/dev/null || true
+                        '''
+                    }
+                }
+            }
+        }
+
+        // ── Stage 7: Deploy to Staging ────────────────────────────────────────
+        stage('Deploy to Staging') {
+            when {
+                expression { DEPLOY_ENV == 'staging' || DEPLOY_ENV == 'production' }
+            }
+            steps {
+                container('kubectl') {
+                    withAWS(credentials: config.awsCredId, region: config.awsRegion) {
+                        script {
+                            claimxDeploy.rolloutWithVerification(
+                                env: 'staging',
+                                backendImage: "${BACKEND_IMAGE}:${IMAGE_TAG}",
+                                frontendImage: "${FRONTEND_IMAGE}:${IMAGE_TAG}",
+                                namespace: config.namespace,
+                                clusterName: "claimx-staging-eks",
+                                awsRegion: config.awsRegion,
+                                timeout: 300,
+                            )
+                        }
+                    }
+                }
+            }
+            post {
+                failure {
+                    script {
+                        claimxDeploy.rollback(env: 'staging', namespace: config.namespace)
+                        claimxNotify.deployFailed(config.slackChannel, 'staging', IMAGE_TAG)
+                    }
+                }
+            }
+        }
+
+        // ── Stage 8: Integration Tests (Post Staging Deploy) ──────────────────
+        stage('Integration Tests') {
+            when {
+                expression { DEPLOY_ENV == 'staging' || DEPLOY_ENV == 'production' }
+            }
+            steps {
+                container('build') {
+                    sh '''
+                        pip install httpx pytest --quiet
+
+                        # Run smoke tests against staging endpoint
+                        CLAIMX_BASE_URL="${STAGING_URL:-https://staging.claimx.internal}" \
+                        pytest jenkins/scripts/integration_tests.py \
+                            -v \
+                            --junit-xml=integration-test-results.xml \
+                            --tb=short
+                    '''
+                }
+            }
+            post {
+                always {
+                    junit testResults: 'integration-test-results.xml', allowEmptyResults: true
+                }
+            }
+        }
+
+        // ── Stage 9: Production Approval Gate ─────────────────────────────────
+        stage('Production Approval') {
+            when {
+                allOf {
+                    expression { DEPLOY_ENV == 'production' }
+                    expression { !params.FORCE_DEPLOY }
+                    branch 'main'
+                }
+            }
+            steps {
+                script {
+                    claimxNotify.pendingApproval(config.slackChannel, IMAGE_TAG)
+
+                    def approvalResponse = input(
+                        id: 'production-approval',
+                        message: "Deploy ClaimX ${IMAGE_TAG} to PRODUCTION?",
+                        submitter: config.prodApprovers,
+                        submitterParameter: 'APPROVED_BY',
+                        parameters: [
+                            choice(
+                                name: 'DEPLOY_STRATEGY',
+                                choices: ['rolling', 'blue-green'],
+                                description: 'Deployment strategy'
+                            ),
+                            booleanParam(
+                                name: 'RUN_SMOKE_TESTS',
+                                defaultValue: true,
+                                description: 'Run smoke tests after production deploy'
+                            ),
+                        ],
+                        ok: 'APPROVE',
+                        timeout: [time: 2, unit: 'HOURS'],
+                    )
+
+                    env.APPROVED_BY = approvalResponse.APPROVED_BY
+                    env.DEPLOY_STRATEGY = approvalResponse.DEPLOY_STRATEGY
+                    env.RUN_PROD_SMOKE_TESTS = approvalResponse.RUN_SMOKE_TESTS.toString()
+
+                    echo "Production deployment approved by: ${env.APPROVED_BY}"
+                    echo "Strategy: ${env.DEPLOY_STRATEGY}"
+                }
+            }
+        }
+
+        // ── Stage 10: Deploy to Production ────────────────────────────────────
+        stage('Deploy to Production') {
+            when {
+                allOf {
+                    expression { DEPLOY_ENV == 'production' }
+                    branch 'main'
+                }
+            }
+            steps {
+                container('kubectl') {
+                    withAWS(credentials: config.awsCredId, region: config.awsRegion) {
+                        script {
+                            claimxDeploy.rolloutWithVerification(
+                                env: 'production',
+                                backendImage: "${BACKEND_IMAGE}:${IMAGE_TAG}",
+                                frontendImage: "${FRONTEND_IMAGE}:${IMAGE_TAG}",
+                                namespace: config.namespace,
+                                clusterName: "claimx-production-eks",
+                                awsRegion: config.awsRegion,
+                                timeout: 600,
+                            )
+                        }
+                    }
+                }
+            }
+            post {
+                failure {
+                    script {
+                        claimxDeploy.rollback(env: 'production', namespace: config.namespace)
+                        claimxNotify.deployFailed(config.slackChannel, 'production', IMAGE_TAG)
+                        // Page on-call for production failures
+                        claimxNotify.pageOnCall("Production deploy FAILED: ${IMAGE_TAG}")
+                    }
+                }
+            }
+        }
+
+        // ── Stage 11: Post-Deploy Smoke Tests ─────────────────────────────────
+        stage('Smoke Tests') {
+            when {
+                expression { env.RUN_PROD_SMOKE_TESTS == 'true' || DEPLOY_ENV == 'staging' }
+            }
+            steps {
+                container('build') {
+                    sh '''
+                        BASE_URL="${DEPLOY_ENV}" == "production" \
+                            ? "${PROD_URL:-https://claimx.yourdomain.com}" \
+                            : "${STAGING_URL:-https://staging.claimx.internal}"
+
+                        python3 jenkins/scripts/smoke_tests.py \
+                            --base-url "$BASE_URL" \
+                            --timeout 30 \
+                            --retries 3
+                    '''
+                }
+            }
+        }
+    }
+
+    // ── Post Actions ──────────────────────────────────────────────────────────
+    post {
+        success {
+            script {
+                claimxNotify.success(config.slackChannel, IMAGE_TAG, DEPLOY_ENV)
+
+                // Tag successful production deploy in git
+                if (DEPLOY_ENV == 'production' && env.IS_RELEASE == 'true') {
+                    sh "git tag -a 'deployed-${IMAGE_TAG}' -m 'Deployed to production by ${env.APPROVED_BY ?: 'pipeline'}'"
+                    sh "git push origin 'deployed-${IMAGE_TAG}' 2>/dev/null || true"
+                }
+            }
+        }
+
+        failure {
+            script {
+                claimxNotify.failed(config.slackChannel, IMAGE_TAG, DEPLOY_ENV, currentBuild.result)
+            }
+        }
+
+        unstable {
+            script {
+                claimxNotify.unstable(config.slackChannel, IMAGE_TAG)
+            }
+        }
+
+        always {
+            // Clean up Docker images from build agent
+            container('dind') {
+                sh '''
+                    docker rmi "${BACKEND_IMAGE}:${IMAGE_TAG}" 2>/dev/null || true
+                    docker rmi "${FRONTEND_IMAGE}:${IMAGE_TAG}" 2>/dev/null || true
+                    docker system prune -f --filter "until=2h" 2>/dev/null || true
+                '''
+            }
+
+            // Publish test report summary
+            publishHTML(target: [
+                reportDir: 'backend/coverage-html',
+                reportFiles: 'index.html',
+                reportName: 'Coverage Report',
+                allowMissing: true,
+                keepAll: true,
+            ])
+        }
+    }
+}
+
+// ── Helper: Resolve deployment environment from branch name ───────────────────
+def resolveDeployEnv(String param, String branch) {
+    if (param != 'auto') return param
+    if (branch == 'main')              return 'production'
+    if (branch.startsWith('release/')) return 'staging'
+    if (branch == 'develop')           return 'staging'
+    return 'skip'
+}

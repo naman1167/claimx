@@ -1,0 +1,165 @@
+###############################################################################
+# ClaimX Ingress
+#
+# Uses NGINX Ingress Controller (ingress-nginx), installed via Helm.
+# The ALB forwards all traffic to the Ingress Controller NodePort.
+# The Ingress Controller then routes to the appropriate Service based on
+# path prefix rules.
+#
+# Traffic Flow:
+#   Internet
+#   → ALB (port 443, TLS terminated)
+#   → Ingress Controller Pod (NodePort 30080)
+#   → Service: claimx-frontend (port 80→8080) for path /
+#   → Service: claimx-backend (port 8000)     for path /api
+#
+# Path Routing:
+#   /api/v1/*  → claimx-backend:8000   (FastAPI)
+#   /docs      → claimx-backend:8000   (Swagger UI — restrict in prod)
+#   /redoc     → claimx-backend:8000   (ReDoc — restrict in prod)
+#   /health    → claimx-backend:8000   (health endpoint for ALB)
+#   /*         → claimx-frontend:80    (React SPA)
+###############################################################################
+
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: claimx-ingress
+  namespace: claimx
+  labels:
+    app.kubernetes.io/name: claimx
+    app.kubernetes.io/component: ingress
+  annotations:
+    # ── Ingress Class ────────────────────────────────────────────────────
+    kubernetes.io/ingress.class: "nginx"
+
+    # ── TLS / SSL ────────────────────────────────────────────────────────
+    # TLS termination happens at the ALB level.
+    # The Ingress Controller receives plain HTTP from the ALB.
+    # For end-to-end TLS (ALB → Ingress → Pod), configure cert-manager here.
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+
+    # ── Request Handling ──────────────────────────────────────────────────
+    # Match proxy timeouts to FastAPI's operation timeouts
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "5"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+
+    # File upload limit — must match backend MAX_FILE_SIZE_MB + overhead
+    nginx.ingress.kubernetes.io/proxy-body-size: "15m"
+
+    # ── Rate Limiting ─────────────────────────────────────────────────────
+    # Protect auth endpoints from brute-force attacks
+    nginx.ingress.kubernetes.io/limit-rps: "20"          # 20 req/sec per IP
+    nginx.ingress.kubernetes.io/limit-connections: "10"   # 10 concurrent per IP
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "3"
+
+    # ── Security Headers ──────────────────────────────────────────────────
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      more_set_headers "X-Frame-Options: SAMEORIGIN";
+      more_set_headers "X-Content-Type-Options: nosniff";
+      more_set_headers "X-XSS-Protection: 1; mode=block";
+      more_set_headers "Referrer-Policy: strict-origin-when-cross-origin";
+      more_set_headers "Strict-Transport-Security: max-age=31536000; includeSubDomains; preload";
+
+    # ── CORS ─────────────────────────────────────────────────────────────
+    nginx.ingress.kubernetes.io/enable-cors: "true"
+    nginx.ingress.kubernetes.io/cors-allow-methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+    nginx.ingress.kubernetes.io/cors-allow-headers: "Authorization, Content-Type, Accept"
+    nginx.ingress.kubernetes.io/cors-allow-credentials: "true"
+
+    # ── Rewrite Rules ─────────────────────────────────────────────────────
+    # Strip /api prefix before forwarding to backend
+    # FastAPI routes are: /api/v1/... so we keep the full path
+    nginx.ingress.kubernetes.io/use-regex: "true"
+
+spec:
+  ingressClassName: nginx
+
+  # TLS — cert-manager populates this secret if cert-manager is installed
+  # Without cert-manager, the ALB handles TLS termination
+  tls:
+    - hosts:
+        - claimx.yourdomain.com
+      secretName: claimx-tls-cert
+
+  rules:
+    - host: claimx.yourdomain.com
+      http:
+        paths:
+          # ── Backend paths — must come BEFORE the catch-all frontend rule
+          - path: /api/
+            pathType: Prefix
+            backend:
+              service:
+                name: claimx-backend
+                port:
+                  number: 8000
+
+          - path: /docs
+            pathType: Exact
+            backend:
+              service:
+                name: claimx-backend
+                port:
+                  number: 8000
+
+          - path: /redoc
+            pathType: Exact
+            backend:
+              service:
+                name: claimx-backend
+                port:
+                  number: 8000
+
+          - path: /openapi.json
+            pathType: Exact
+            backend:
+              service:
+                name: claimx-backend
+                port:
+                  number: 8000
+
+          - path: /health
+            pathType: Prefix
+            backend:
+              service:
+                name: claimx-backend
+                port:
+                  number: 8000
+
+          # ── Frontend — catch-all for all other paths (SPA routing)
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: claimx-frontend
+                port:
+                  number: 80
+
+---
+###############################################################################
+# Ingress for internal tools (Swagger UI access restricted to VPN/office IP)
+# Uncomment and configure when needed for security.
+###############################################################################
+# apiVersion: networking.k8s.io/v1
+# kind: Ingress
+# metadata:
+#   name: claimx-internal-ingress
+#   namespace: claimx
+#   annotations:
+#     kubernetes.io/ingress.class: "nginx"
+#     nginx.ingress.kubernetes.io/whitelist-source-range: "203.0.113.0/24"  # office IP
+# spec:
+#   rules:
+#     - host: api-internal.claimx.yourdomain.com
+#       http:
+#         paths:
+#           - path: /docs
+#             pathType: Prefix
+#             backend:
+#               service:
+#                 name: claimx-backend
+#                 port:
+#                   number: 8000

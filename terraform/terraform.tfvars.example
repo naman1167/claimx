@@ -1,0 +1,55 @@
+###############################################################################
+# ClaimX — Example Terraform Variable Values
+#
+# USAGE:
+#   cp terraform.tfvars.example terraform.tfvars
+#   # Edit values for your environment
+#   # Set sensitive values via environment variables instead of this file:
+#     export TF_VAR_db_password="<strong-password>"
+#     export TF_VAR_app_secret_key="<32-char-random-string>"
+#     export TF_VAR_admin_password="<admin-password>"
+#
+# NEVER commit terraform.tfvars to source control — add it to .gitignore.
+###############################################################################
+
+# ── General ──────────────────────────────────────────────────────────────────
+aws_region   = "ap-south-1"
+environment  = "production"
+project_name = "claimx"
+
+# ── Networking ───────────────────────────────────────────────────────────────
+vpc_cidr             = "10.0.0.0/16"
+availability_zones   = ["ap-south-1a", "ap-south-1b"]
+public_subnet_cidrs  = ["10.0.1.0/24", "10.0.2.0/24"]
+private_subnet_cidrs = ["10.0.10.0/24", "10.0.11.0/24"]
+enable_nat_gateway   = true
+single_nat_gateway   = false   # Set true to save ~$32/month in non-prod
+
+# ── EKS ──────────────────────────────────────────────────────────────────────
+eks_cluster_version     = "1.29"
+eks_node_instance_types = ["t3.medium"]
+eks_node_desired_size   = 2
+eks_node_min_size       = 2
+eks_node_max_size       = 6
+eks_node_disk_size      = 50
+
+# ── ECR ──────────────────────────────────────────────────────────────────────
+ecr_image_retention_count = 20
+ecr_scan_on_push          = true
+
+# ── Database ─────────────────────────────────────────────────────────────────
+db_instance_class        = "db.t3.medium"
+db_name                  = "claimx_db"
+db_username              = "claimx_master"
+# db_password            = ""   # Set via TF_VAR_db_password — NEVER here
+db_allocated_storage     = 100
+db_backup_retention_days = 7
+db_multi_az              = true
+
+# ── Application ───────────────────────────────────────────────────────────────
+domain_name        = "claimx.yourdomain.com"   # Leave "" to skip DNS/TLS
+backend_image_tag  = "latest"
+frontend_image_tag = "latest"
+admin_email        = "admin@claimx.com"
+# app_secret_key   = ""   # Set via TF_VAR_app_secret_key
+# admin_password   = ""   # Set via TF_VAR_admin_password

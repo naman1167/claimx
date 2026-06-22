@@ -1,0 +1,66 @@
+# ══════════════════════════════════════════════════════════════════════════════
+#  ClaimX – ELK Stack (Elasticsearch + Kibana)
+#
+#  Lightweight config for 8GB RAM laptops.
+#  Elasticsearch heap reduced to 512MB (default is 1GB).
+#
+#  Usage:
+#    docker compose -f docker-compose.elk.yml up -d
+#    Kibana:        http://localhost:5601
+#    Elasticsearch: http://localhost:9200
+# ══════════════════════════════════════════════════════════════════════════════
+
+networks:
+  claimx-network:
+    external: true
+
+services:
+
+  # ── Elasticsearch ──────────────────────────────────────────────────────────
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.12.0
+    container_name: claimx-elasticsearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.security.http.ssl.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - cluster.name=claimx-logging
+      - bootstrap.memory_lock=true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      - "9200:9200"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    networks:
+      - claimx-network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\"\\|\"status\":\"yellow\"'"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ── Kibana ──────────────────────────────────────────────────────────────────
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.12.0
+    container_name: claimx-kibana
+    restart: unless-stopped
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - xpack.security.enabled=false
+      - "NODE_OPTIONS=--max-old-space-size=512"
+    ports:
+      - "5601:5601"
+    networks:
+      - claimx-network
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+volumes:
+  elasticsearch_data:
+    name: claimx_elasticsearch_data

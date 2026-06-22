@@ -1,0 +1,327 @@
+###############################################################################
+# ClaimX Backend Deployment
+#
+# Runs the FastAPI application. Design decisions:
+#
+#   REPLICAS: 2 minimum — ensures one pod is always available during a
+#     rolling update. HPA scales this up based on CPU/memory.
+#
+#   ANTI-AFFINITY: podAntiAffinity with preferredDuringScheduling ensures
+#     the scheduler tries to place backend pods on different nodes and
+#     different AZs. Hard anti-affinity (required) would block scheduling
+#     when only one node is available — preferred is safer.
+#
+#   TOPOLOGY SPREAD: Distributes pods evenly across AZs. Complements
+#     anti-affinity to prevent all pods landing in one AZ.
+#
+#   PROBES:
+#     startupProbe:   Gives the app 60 seconds to start (DB migrations etc.)
+#                     Prevents liveness from killing a slow-starting pod.
+#     livenessProbe:  Kills and restarts the pod if the app becomes deadlocked.
+#     readinessProbe: Removes the pod from Service endpoints if it can't serve
+#                     traffic (e.g., DB connection dropped). Traffic is only
+#                     sent to ready pods.
+#
+#   SECURITY CONTEXT:
+#     - Non-root user (UID 1001) matches what the Dockerfile sets
+#     - readOnlyRootFilesystem prevents runtime modifications by attackers
+#     - allowPrivilegeEscalation=false blocks sudo-style escalation
+#     - Drop ALL capabilities — containers don't need any Linux capabilities
+#
+#   RESOURCE REQUESTS/LIMITS:
+#     Requests are what the scheduler uses for bin-packing.
+#     Limits are hard caps — pod is OOMKilled if it exceeds memory limit.
+#     CPU limit is intentionally 4x the request (burstable QoS) so pods
+#     can spike without throttling during claim processing bursts.
+###############################################################################
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: claimx-backend
+  namespace: claimx
+  labels:
+    app.kubernetes.io/name: claimx
+    app.kubernetes.io/component: backend
+    app.kubernetes.io/version: "1.0.0"
+  annotations:
+    deployment.kubernetes.io/revision: "1"
+    # Instructs the rollout controller to use RollingUpdate strategy
+    kubernetes.io/change-cause: "Initial deployment"
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5     # keep 5 ReplicaSets for rollback
+
+  selector:
+    matchLabels:
+      app: claimx-backend
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1        # allow 1 extra pod above desired during update
+      maxUnavailable: 0  # ZERO downtime: never remove a pod until new one is ready
+
+  template:
+    metadata:
+      labels:
+        app: claimx-backend
+        app.kubernetes.io/name: claimx
+        app.kubernetes.io/component: backend
+        version: "1.0.0"
+      annotations:
+        # Prometheus scrape config — picked up by prometheus-operator ServiceMonitor
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "8000"
+        # Force pod restart when configmap changes (via checksum annotation)
+        # In CI: kubectl set annotation deployment/claimx-backend configmap-hash=$(kubectl get cm claimx-backend-config -o json | sha256sum)
+        configmap-hash: "placeholder-update-in-ci"
+
+    spec:
+      serviceAccountName: claimx-backend
+
+      # ── Scheduling ──────────────────────────────────────────────────────
+      # Prefer spreading across nodes
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values: [claimx-backend]
+                topologyKey: kubernetes.io/hostname
+            - weight: 50
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values: [claimx-backend]
+                topologyKey: topology.kubernetes.io/zone
+
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: claimx-backend
+
+      # ── Security Context (Pod level) ──────────────────────────────────
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001       # matches Dockerfile USER claimx
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault  # apply default seccomp syscall filter
+
+      # ── Init Container ───────────────────────────────────────────────
+      # Wait for PostgreSQL to be ready before starting the app.
+      # Uses pg_isready to test the actual DB connection, not just DNS.
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:16-alpine
+          command:
+            - sh
+            - -c
+            - |
+              until pg_isready -h $DB_HOST -p 5432 -U $DB_USER; do
+                echo "Waiting for PostgreSQL..."; sleep 2;
+              done
+              echo "PostgreSQL is ready."
+          env:
+            - name: DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: claimx-db-credentials
+                  key: POSTGRES_HOST
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: claimx-db-credentials
+                  key: POSTGRES_USER
+          resources:
+            requests: { cpu: "50m", memory: "32Mi" }
+            limits:   { cpu: "100m", memory: "64Mi" }
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+
+      containers:
+        - name: backend
+          # Replace with your actual ECR URL — managed by CI
+          image: "ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/claimx-production/backend:latest"
+          imagePullPolicy: Always   # always pull in production to get latest security patches
+
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+
+          # ── Environment Variables ────────────────────────────────────
+          envFrom:
+            - configMapRef:
+                name: claimx-backend-config
+          env:
+            # Sensitive values from secrets only — never in configmaps
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: claimx-backend-secrets
+                  key: DATABASE_URL
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: claimx-backend-secrets
+                  key: SECRET_KEY
+            - name: ADMIN_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: claimx-backend-secrets
+                  key: ADMIN_EMAIL
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: claimx-backend-secrets
+                  key: ADMIN_PASSWORD
+            - name: ADMIN_FIRST_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: claimx-backend-secrets
+                  key: ADMIN_FIRST_NAME
+            - name: ADMIN_LAST_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: claimx-backend-secrets
+                  key: ADMIN_LAST_NAME
+            # Downward API — inject pod info for structured logging
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+
+          # ── Resource Constraints ─────────────────────────────────────
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+
+          # ── Health Probes ────────────────────────────────────────────
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            failureThreshold: 30   # 30 * 2s = 60s for startup
+            periodSeconds: 2
+            timeoutSeconds: 5
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+            successThreshold: 1
+
+          # ── Security Context (Container level) ───────────────────────
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1001
+            capabilities:
+              drop: ["ALL"]   # drop all Linux capabilities
+
+          # ── Volume Mounts ────────────────────────────────────────────
+          volumeMounts:
+            - name: uploads
+              mountPath: /app/uploads
+            - name: tmp
+              mountPath: /tmp   # readOnlyRootFilesystem needs explicit /tmp
+
+      # ── Volumes ────────────────────────────────────────────────────────
+      volumes:
+        - name: uploads
+          persistentVolumeClaim:
+            claimName: claimx-uploads-pvc
+        - name: tmp
+          emptyDir: {}   # ephemeral, in-memory
+
+      # ── Lifecycle ──────────────────────────────────────────────────────
+      terminationGracePeriodSeconds: 30   # gives uvicorn time to drain connections
+
+      # ── Node Selection ─────────────────────────────────────────────────
+      nodeSelector:
+        "node.claimx.io/type": "application"
+
+---
+###############################################################################
+# ServiceAccount for the backend pod
+# Annotated with the IAM Role ARN for IRSA (AWS SDK inside the app assumes
+# this role to access CloudWatch, S3, etc. without static credentials)
+###############################################################################
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: claimx-backend
+  namespace: claimx
+  labels:
+    app.kubernetes.io/name: claimx
+    app.kubernetes.io/component: backend
+  annotations:
+    # Replace with actual ARN from Terraform output: module.iam.backend_pod_role_arn
+    eks.amazonaws.com/role-arn: "arn:aws:iam::ACCOUNT_ID:role/claimx-production-backend-pod-role"
+    eks.amazonaws.com/token-expiration: "86400"
+
+---
+###############################################################################
+# PersistentVolumeClaim for document uploads
+# Uses the EBS CSI driver StorageClass (gp3, single-AZ).
+# NOTE: EBS volumes are AZ-specific. In production, use EFS for multi-AZ
+# document storage, or migrate to S3 (preferred for scale).
+###############################################################################
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: claimx-uploads-pvc
+  namespace: claimx
+  labels:
+    app.kubernetes.io/name: claimx
+    app.kubernetes.io/component: backend
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: gp3
+  resources:
+    requests:
+      storage: 20Gi

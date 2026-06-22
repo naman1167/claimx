@@ -1,0 +1,70 @@
+{
+  "__comment": "ClaimX Database Dashboard — PostgreSQL performance, connections, locks, replication",
+  "panels": [
+    {
+      "id": 1, "title": "Active DB Connections",
+      "type": "timeseries",
+      "description": "Active PostgreSQL connections. Max_connections = 100 by default on db.t3.medium. Alert at 80%.",
+      "targets": [{ "expr": "pg_stat_activity_count{datname='claimx_db'}", "legendFormat": "Active Connections" }],
+      "fieldConfig": { "defaults": { "unit": "short",
+        "thresholds": { "steps": [{"color":"green","value":null},{"color":"yellow","value":70},{"color":"red","value":90}] }
+      }}
+    },
+    {
+      "id": 2, "title": "Transactions Per Second",
+      "type": "timeseries",
+      "description": "Committed + rolled-back transactions per second. Baseline for ClaimX: 10-50 TPS during business hours.",
+      "targets": [
+        { "expr": "claimx:postgres_tps:rate5m", "legendFormat": "TPS" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 3, "title": "Cache Hit Ratio (%)",
+      "type": "stat",
+      "description": "Percentage of block reads served from shared_buffers (memory) vs disk. Target: >99%. Below 90% = add shared_buffers.",
+      "targets": [{
+        "expr": "pg_stat_database_blks_hit{datname='claimx_db'} / (pg_stat_database_blks_hit{datname='claimx_db'} + pg_stat_database_blks_read{datname='claimx_db'} + 1) * 100",
+        "legendFormat": "Cache Hit %"
+      }],
+      "fieldConfig": { "defaults": { "unit": "percent",
+        "thresholds": { "steps": [{"color":"red","value":null},{"color":"yellow","value":90},{"color":"green","value":99}] }
+      }}
+    },
+    {
+      "id": 4, "title": "Deadlocks / second",
+      "type": "timeseries",
+      "description": "Deadlock rate. Any non-zero value warrants investigation. Deadlocks cause transaction rollbacks and retry overhead.",
+      "targets": [{
+        "expr": "rate(pg_stat_database_deadlocks{datname='claimx_db'}[5m])",
+        "legendFormat": "Deadlocks/s"
+      }],
+      "fieldConfig": { "defaults": { "unit": "ops", "color": { "fixedColor": "red", "mode": "fixed" } } }
+    },
+    {
+      "id": 5, "title": "Replication Lag (seconds)",
+      "type": "timeseries",
+      "description": "RDS Multi-AZ replication lag. Should be near-zero. Spikes indicate I/O pressure on primary.",
+      "targets": [{ "expr": "pg_replication_lag", "legendFormat": "Lag (seconds)" }],
+      "fieldConfig": { "defaults": { "unit": "s",
+        "thresholds": { "steps": [{"color":"green","value":null},{"color":"yellow","value":5},{"color":"red","value":30}] }
+      }}
+    },
+    {
+      "id": 6, "title": "Table Sizes",
+      "type": "bargauge",
+      "description": "Top 10 table sizes in claimx_db. Claim documents and status history grow fastest.",
+      "targets": [{
+        "expr": "topk(10, pg_stat_user_tables_n_live_tup{datname='claimx_db'})",
+        "legendFormat": "{{ relname }}"
+      }],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    }
+  ],
+  "refresh": "1m",
+  "tags": ["claimx", "database", "postgresql"],
+  "time": { "from": "now-6h", "to": "now" },
+  "title": "ClaimX — Database Dashboard",
+  "uid": "claimx-database",
+  "version": 1
+}

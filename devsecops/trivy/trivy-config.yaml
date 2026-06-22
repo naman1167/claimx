@@ -1,0 +1,81 @@
+###############################################################################
+# Trivy Security Scanner Configuration — ClaimX
+#
+# Used by:
+#   - Jenkins CI pipeline (image scanning, K8s manifest scanning)
+#   - Kubernetes CronJob (weekly scheduled scans)
+#   - Pre-commit hooks (IaC scanning)
+###############################################################################
+
+# Global settings
+quiet: false
+no-progress: false
+timeout: "10m"
+
+# Severity thresholds
+severity:
+  - CRITICAL
+  - HIGH
+  # Uncomment to also catch MEDIUM in CI:
+  # - MEDIUM
+
+# Exit codes
+exit-code: 1              # non-zero exit if vulnerabilities found above threshold
+
+# Report format
+format: "table"           # options: table, json, sarif, cyclonedx, spdx
+
+# Scan types enabled
+scan:
+  # Container image scanning
+  image:
+    skip-dirs:
+      - /usr/share/doc
+      - /usr/share/man
+    skip-files:
+      - /etc/ssl/certs/ca-certificates.crt
+    # Ignore unfixed vulnerabilities (they can't be remediated by us)
+    ignore-unfixed: true
+
+  # Filesystem / IaC scanning
+  fs:
+    scanners:
+      - vuln
+      - secret
+      - misconfig
+    secret:
+      config: "/devsecops/trivy/secret-config.yaml"
+
+  # Kubernetes manifest scanning
+  config:
+    policy-namespaces:
+      - "builtin.kubernetes"
+      - "builtin.dockerfile"
+    # Checks map to CIS Kubernetes Benchmark
+    checks:
+      - "container-security-context"
+      - "no-privilege-escalation"
+      - "run-as-non-root"
+      - "read-only-root-filesystem"
+      - "no-host-network"
+      - "no-host-pid"
+      - "resource-limits"
+      - "drop-capabilities"
+      - "no-latest-image-tag"
+      - "liveness-probe"
+      - "readiness-probe"
+
+# CVE ignore list — acknowledged exceptions with justification
+# Format: CVE-ID [expiry-date] # reason
+vulnerability:
+  ignore-file: "/devsecops/trivy/.trivyignore"
+
+# Cache
+cache:
+  dir: "/tmp/trivy-cache"
+  backend: "fs"
+
+# SBOM (Software Bill of Materials) — generate for compliance
+sbom:
+  format: "cyclonedx"
+  output: "/tmp/sbom-{image}.json"

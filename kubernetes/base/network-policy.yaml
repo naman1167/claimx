@@ -1,0 +1,178 @@
+###############################################################################
+# ClaimX Network Policies
+#
+# Kubernetes NetworkPolicies implement Layer-3/4 network segmentation
+# WITHIN the cluster. Without NetworkPolicies, every pod can reach every
+# other pod on any port — a flat, open network.
+#
+# With these policies:
+#   - Frontend pods → Backend pods (port 8000) ONLY
+#   - Backend pods  → PostgreSQL pods (port 5432) ONLY
+#   - Backend pods  → External HTTPS (for AWS APIs) ONLY
+#   - No direct internet access for database pods
+#   - Ingress controller → Frontend and Backend (traffic entry point)
+#   - Prometheus → Backend (metrics scraping)
+#
+# REQUIREMENT: NetworkPolicy requires a CNI that supports it.
+#   AWS VPC CNI alone does NOT enforce NetworkPolicy.
+#   Install Calico or Cilium as a separate CNI policy engine.
+#   AWS recommends: amazon-vpc-cni with Network Policy Controller (EKS 1.25+)
+###############################################################################
+
+# ── Default Deny All ─────────────────────────────────────────────────────────
+# Deny all ingress and egress for every pod in the namespace by default.
+# Subsequent policies ALLOW specific traffic. This is a whitelist model.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: claimx
+spec:
+  podSelector: {}    # selects ALL pods in namespace
+  policyTypes:
+    - Ingress
+    - Egress
+
+---
+# ── Allow DNS Egress (all pods) ───────────────────────────────────────────────
+# All pods need DNS resolution. kube-dns runs in kube-system on UDP/TCP 53.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: claimx
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+
+---
+# ── Frontend: Allow ingress from Ingress Controller ───────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-to-frontend
+  namespace: claimx
+spec:
+  podSelector:
+    matchLabels:
+      app: claimx-frontend
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - port: 8080
+          protocol: TCP
+  egress:
+    # Frontend Nginx proxies /api/* to backend
+    - to:
+        - podSelector:
+            matchLabels:
+              app: claimx-backend
+      ports:
+        - port: 8000
+          protocol: TCP
+
+---
+# ── Backend: Allow ingress from Frontend and Ingress Controller ───────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-to-backend
+  namespace: claimx
+spec:
+  podSelector:
+    matchLabels:
+      app: claimx-backend
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # From Ingress Controller
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - port: 8000
+          protocol: TCP
+    # From Frontend (Nginx proxy)
+    - from:
+        - podSelector:
+            matchLabels:
+              app: claimx-frontend
+      ports:
+        - port: 8000
+          protocol: TCP
+    # From Prometheus (metrics scraping)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - port: 8000
+          protocol: TCP
+  egress:
+    # To PostgreSQL
+    - to:
+        - podSelector:
+            matchLabels:
+              app: claimx-postgres
+      ports:
+        - port: 5432
+          protocol: TCP
+    # To AWS APIs (CloudWatch, S3, RDS) — via NAT Gateway
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8      # no egress to other internal VPC resources
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP
+
+---
+# ── PostgreSQL: Allow ingress from Backend only ───────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-to-postgres
+  namespace: claimx
+spec:
+  podSelector:
+    matchLabels:
+      app: claimx-postgres
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: claimx-backend
+      ports:
+        - port: 5432
+          protocol: TCP
+  egress: []   # PostgreSQL has no outbound requirements

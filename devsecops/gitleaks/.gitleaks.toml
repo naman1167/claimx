@@ -1,0 +1,71 @@
+###############################################################################
+# Gitleaks Configuration — ClaimX
+#
+# Scans git history and staged changes for secrets before they reach the repo.
+# Used in:
+#   - Pre-commit hook (blocks local commits)
+#   - Jenkins pipeline (blocks merges to main)
+###############################################################################
+
+title = "ClaimX Secret Detection"
+
+[extend]
+# Use the default gitleaks rules as a base
+useDefault = true
+
+[[rules]]
+id = "claimx-jwt-secret"
+description = "ClaimX JWT Secret Key"
+regex = '''SECRET_KEY\s*=\s*['"][a-f0-9]{64}['"]'''
+tags = ["secret", "jwt", "claimx"]
+severity = "CRITICAL"
+
+[[rules]]
+id = "postgres-dsn"
+description = "PostgreSQL connection string with credentials"
+regex = '''postgresql(\+asyncpg)?://[^:]+:[^@]+@[^/]+/\S+'''
+tags = ["secret", "database", "claimx"]
+severity = "CRITICAL"
+
+[[rules]]
+id = "vault-token"
+description = "HashiCorp Vault token"
+regex = '''hvs\.[A-Za-z0-9]{24,}'''
+tags = ["secret", "vault"]
+severity = "CRITICAL"
+
+[[rules]]
+id = "backup-encryption-key"
+description = "Backup AES encryption key"
+regex = '''BACKUP_ENCRYPTION_KEY\s*=\s*['"][A-Za-z0-9+/=]{40,}['"]'''
+tags = ["secret", "encryption"]
+severity = "CRITICAL"
+
+[[rules]]
+id = "aws-access-key-claimx"
+description = "AWS Access Key ID"
+regex = '''(A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}'''
+tags = ["secret", "aws"]
+severity = "CRITICAL"
+
+# ── Allowlist ─────────────────────────────────────────────────────────────────
+[allowlist]
+description = "Known safe values — test fixtures, documentation, examples"
+paths = [
+    '''tests/fixtures/.*''',
+    '''devsecops/gitleaks/.*''',
+    '''\.md$''',
+    '''docs/.*''',
+]
+regexes = [
+    # Example/placeholder values
+    '''REPLACE_.*''',
+    '''your-secret-here''',
+    '''<your-.*>''',
+    # base64 placeholders in secrets template
+    '''REPLACE_BASE64.*''',
+]
+commits = [
+    # If you need to add known-safe commit hashes, list them here
+    # "abc123def456..."
+]

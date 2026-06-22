@@ -1,0 +1,172 @@
+###############################################################################
+# ClaimX — Prometheus Configuration
+#
+# Deployed via kube-prometheus-stack Helm chart.
+# This file shows the custom additions on top of the standard chart defaults.
+#
+# Scrape targets:
+#   - Kubernetes API server (built-in)
+#   - Node metrics via node_exporter DaemonSet
+#   - Pod metrics via cAdvisor (embedded in kubelet)
+#   - ClaimX backend /metrics endpoint
+#   - PostgreSQL via postgres_exporter
+#   - NGINX Ingress Controller metrics
+#   - Alertmanager itself (for meta-monitoring)
+###############################################################################
+
+global:
+  scrape_interval:     15s   # how often to scrape each target
+  evaluation_interval: 15s   # how often to evaluate alert rules
+  scrape_timeout:      10s
+
+  external_labels:
+    cluster:     claimx-production
+    region:      ap-south-1
+    environment: production
+
+# ── Alertmanager ──────────────────────────────────────────────────────────────
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager.monitoring.svc.cluster.local:9093']
+      timeout: 10s
+      api_version: v2
+
+# ── Rule Files ────────────────────────────────────────────────────────────────
+rule_files:
+  - /etc/prometheus/rules/*.yaml
+
+# ── Scrape Configurations ─────────────────────────────────────────────────────
+scrape_configs:
+
+  # ── ClaimX Backend ──────────────────────────────────────────────────────────
+  # FastAPI exposes /metrics via prometheus-fastapi-instrumentator.
+  # Metrics: http_requests_total, http_request_duration_seconds, etc.
+  - job_name: claimx-backend
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [claimx]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        action: keep
+        regex: "true"
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        action: replace
+        target_label: __metrics_path__
+        regex: (.+)
+      - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+        action: replace
+        regex: ([^:]+)(?::\d+)?;(\d+)
+        replacement: $1:$2
+        target_label: __address__
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        action: replace
+        target_label: app
+      - source_labels: [__meta_kubernetes_namespace]
+        action: replace
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        action: replace
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        action: replace
+        target_label: node
+
+  # ── PostgreSQL Exporter ──────────────────────────────────────────────────────
+  - job_name: claimx-postgres
+    static_configs:
+      - targets: ['postgres-exporter.monitoring.svc.cluster.local:9187']
+        labels:
+          app: claimx-postgres
+          component: database
+    metric_relabel_configs:
+      # Drop high-cardinality table-level metrics for non-ClaimX tables
+      - source_labels: [datname]
+        action: keep
+        regex: "claimx_db|"
+
+  # ── NGINX Ingress Controller ──────────────────────────────────────────────────
+  - job_name: nginx-ingress
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [ingress-nginx]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        action: keep
+        regex: "true"
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_port]
+        action: replace
+        target_label: __address__
+        regex: (.+)
+        replacement: ${1}:10254
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        action: keep
+        regex: ingress-nginx
+      - action: labelmap
+        regex: __meta_kubernetes_pod_label_(.+)
+
+  # ── Kubernetes API Server ────────────────────────────────────────────────────
+  - job_name: kubernetes-apiservers
+    kubernetes_sd_configs:
+      - role: endpoints
+    scheme: https
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_name, __meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: default;kubernetes;https
+
+  # ── Kubelet / cAdvisor ────────────────────────────────────────────────────────
+  - job_name: kubernetes-nodes
+    scheme: https
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      insecure_skip_verify: true
+    bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    kubernetes_sd_configs:
+      - role: node
+    relabel_configs:
+      - action: labelmap
+        regex: __meta_kubernetes_node_label_(.+)
+      - target_label: __address__
+        replacement: kubernetes.default.svc:443
+      - source_labels: [__meta_kubernetes_node_name]
+        regex: (.+)
+        target_label: __metrics_path__
+        replacement: /api/v1/nodes/${1}/proxy/metrics
+
+  - job_name: kubernetes-cadvisor
+    scheme: https
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      insecure_skip_verify: true
+    bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    kubernetes_sd_configs:
+      - role: node
+    relabel_configs:
+      - action: labelmap
+        regex: __meta_kubernetes_node_label_(.+)
+      - target_label: __address__
+        replacement: kubernetes.default.svc:443
+      - source_labels: [__meta_kubernetes_node_name]
+        regex: (.+)
+        target_label: __metrics_path__
+        replacement: /api/v1/nodes/${1}/proxy/metrics/cadvisor
+
+  # ── Node Exporter ─────────────────────────────────────────────────────────────
+  - job_name: node-exporter
+    kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names: [monitoring]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_endpoints_name]
+        action: keep
+        regex: node-exporter
+      - source_labels: [__meta_kubernetes_endpoint_node_name]
+        action: replace
+        target_label: node

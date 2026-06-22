@@ -1,0 +1,118 @@
+{
+  "__comment": "ClaimX Infrastructure Dashboard — Node CPU, Memory, Disk, Network, Pod scheduling",
+  "annotations": { "list": [] },
+  "editable": true,
+  "panels": [
+    {
+      "id": 1,
+      "title": "Node CPU Utilization (%)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "description": "CPU utilization per EKS worker node. Alert at 85%. Cluster Autoscaler adds nodes at sustained high CPU.",
+      "targets": [{
+        "expr": "100 - (avg by(node) (rate(node_cpu_seconds_total{mode='idle'}[5m])) * 100)",
+        "legendFormat": "{{ node }}"
+      }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": { "steps": [{"color":"green","value":null},{"color":"yellow","value":70},{"color":"red","value":85}] }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "title": "Node Memory Utilization (%)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "description": "RAM utilization per node. t3.medium has 4GB. Above 90% = OOMKill risk.",
+      "targets": [{
+        "expr": "(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100",
+        "legendFormat": "{{ node }}"
+      }],
+      "fieldConfig": {
+        "defaults": { "unit": "percent" }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Pod CPU Usage by Container",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "description": "CPU millicores consumed per container. Compares actual vs request vs limit to identify over/under-provisioning.",
+      "targets": [
+        { "expr": "claimx:pod_cpu_usage:sum * 1000", "legendFormat": "{{ pod }} / {{ container }}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "millicores" } }
+    },
+    {
+      "id": 4,
+      "title": "Pod Memory Usage by Container",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "description": "Working set memory per container. Includes active pages. Excludes kernel cache.",
+      "targets": [
+        { "expr": "claimx:pod_memory_usage:sum", "legendFormat": "{{ pod }} / {{ container }}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+    {
+      "id": 5,
+      "title": "Node Disk Usage (%)",
+      "type": "bargauge",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 16 },
+      "description": "Root filesystem usage per node. Alert at 85%. EBS volumes cannot be auto-shrunk.",
+      "targets": [{
+        "expr": "(1 - (node_filesystem_avail_bytes{mountpoint='/',fstype!='tmpfs'} / node_filesystem_size_bytes{mountpoint='/',fstype!='tmpfs'})) * 100",
+        "legendFormat": "{{ node }}"
+      }],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": { "steps": [{"color":"green","value":null},{"color":"yellow","value":70},{"color":"red","value":85}] }
+        }
+      }
+    },
+    {
+      "id": 6,
+      "title": "Network I/O per Node",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 16, "x": 8, "y": 16 },
+      "description": "Network bytes received/transmitted per node. Useful for detecting unexpected data exfiltration or high-bandwidth operations.",
+      "targets": [
+        { "expr": "rate(node_network_receive_bytes_total{device='eth0'}[5m])", "legendFormat": "{{ node }} RX" },
+        { "expr": "rate(node_network_transmit_bytes_total{device='eth0'}[5m]) * -1", "legendFormat": "{{ node }} TX" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "binBps" } }
+    },
+    {
+      "id": 7,
+      "title": "HPA Replica Count",
+      "type": "timeseries",
+      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 24 },
+      "description": "Current vs desired replica count for each HPA target. Shows HPA scaling events in real time.",
+      "targets": [
+        { "expr": "kube_horizontalpodautoscaler_status_current_replicas{namespace='claimx'}", "legendFormat": "{{ horizontalpodautoscaler }} current" },
+        { "expr": "kube_horizontalpodautoscaler_spec_max_replicas{namespace='claimx'}", "legendFormat": "{{ horizontalpodautoscaler }} max" }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Pod Restart Rate",
+      "type": "timeseries",
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 24 },
+      "description": "Pod restart rate over 15 minutes. Non-zero values indicate instability. Alert fires at >3 restarts in 15 minutes.",
+      "targets": [{
+        "expr": "claimx:pod_restarts:rate15m > 0",
+        "legendFormat": "{{ pod }}"
+      }],
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 } }
+    }
+  ],
+  "refresh": "1m",
+  "tags": ["claimx", "infrastructure", "kubernetes"],
+  "time": { "from": "now-6h", "to": "now" },
+  "title": "ClaimX — Infrastructure Dashboard",
+  "uid": "claimx-infrastructure",
+  "version": 1
+}

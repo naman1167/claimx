@@ -1,0 +1,116 @@
+###############################################################################
+# ClaimX Kubernetes Services
+#
+# Service Types:
+#
+#   BACKEND — ClusterIP
+#     Internal-only. Only reachable from within the cluster.
+#     The frontend Nginx config proxies to this service.
+#     The Ingress controller routes /api/* to this service.
+#     Port 8000 = FastAPI uvicorn.
+#
+#   FRONTEND — ClusterIP
+#     Internal-only. The Ingress routes / to this service.
+#     Port 8080 = Nginx (non-root).
+#     The ALB Target Group sends traffic to the Ingress NodePort,
+#     which in turn forwards to this ClusterIP.
+#
+#   POSTGRES — ClusterIP
+#     Internal-only. Only EKS pods in the 'claimx' namespace can reach it.
+#     In production, replace this with an ExternalName service pointing
+#     at the RDS endpoint so no code changes are needed when migrating.
+#
+# Service Discovery:
+#   Within the cluster, services are reachable at:
+#     <service-name>.<namespace>.svc.cluster.local:<port>
+#   E.g.: claimx-backend.claimx.svc.cluster.local:8000
+###############################################################################
+
+# ── Backend Service ───────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: claimx-backend
+  namespace: claimx
+  labels:
+    app.kubernetes.io/name: claimx
+    app.kubernetes.io/component: backend
+  annotations:
+    # Prometheus scrape — if using prometheus-operator without ServiceMonitor
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8000"
+    prometheus.io/path: "/metrics"
+spec:
+  type: ClusterIP
+  selector:
+    app: claimx-backend    # must match pod labels in Deployment
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+  # Session affinity NONE is correct for stateless APIs.
+  # JWT tokens carry all state — no server-side session needed.
+  sessionAffinity: None
+
+---
+# ── Frontend Service ──────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: claimx-frontend
+  namespace: claimx
+  labels:
+    app.kubernetes.io/name: claimx
+    app.kubernetes.io/component: frontend
+spec:
+  type: ClusterIP
+  selector:
+    app: claimx-frontend
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080    # Nginx listens on 8080 (non-root)
+      protocol: TCP
+  sessionAffinity: None
+
+---
+# ── PostgreSQL Service (in-cluster / dev only) ────────────────────────────────
+apiVersion: v1
+kind: Service
+metadata:
+  name: claimx-postgres
+  namespace: claimx
+  labels:
+    app.kubernetes.io/name: claimx
+    app.kubernetes.io/component: postgres
+spec:
+  type: ClusterIP
+  selector:
+    app: claimx-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+      protocol: TCP
+
+---
+# ── PostgreSQL ExternalName Service (PRODUCTION) ──────────────────────────────
+# Uncomment this and comment out the ClusterIP above when using RDS.
+# The application code uses the same DNS name; only this Service changes.
+#
+# apiVersion: v1
+# kind: Service
+# metadata:
+#   name: claimx-postgres
+#   namespace: claimx
+#   labels:
+#     app.kubernetes.io/name: claimx
+#     app.kubernetes.io/component: postgres
+# spec:
+#   type: ExternalName
+#   # Replace with your RDS endpoint from Terraform output: rds_endpoint
+#   externalName: "claimx-production-postgres.abc123.ap-south-1.rds.amazonaws.com"
+#   ports:
+#     - port: 5432
+#       protocol: TCP

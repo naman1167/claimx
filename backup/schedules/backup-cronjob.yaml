@@ -1,0 +1,306 @@
+###############################################################################
+# ClaimX Backup CronJobs
+#
+# Three CronJobs targeting the same backup script with different schedules:
+#   - Daily:   02:00 UTC every day
+#   - Weekly:  03:00 UTC every Sunday
+#   - Monthly: 04:00 UTC on the 1st of each month
+#
+# The script itself detects backup type from the date — the CronJob labels
+# are for Prometheus alerting (backup_type label) and log filtering.
+###############################################################################
+
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup-daily
+  namespace: claimx
+  labels:
+    app: claimx-backup
+    backup-type: daily
+    component: data-protection
+spec:
+  schedule: "0 2 * * *"          # 02:00 UTC daily
+  timeZone: "UTC"
+  concurrencyPolicy: Forbid       # never run two backups simultaneously
+  failedJobsHistoryLimit: 3
+  successfulJobsHistoryLimit: 7
+  startingDeadlineSeconds: 1800   # must start within 30 min of scheduled time
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600 # kill if backup takes > 1 hour
+      template:
+        metadata:
+          labels:
+            app: claimx-backup
+            backup-type: daily
+        spec:
+          serviceAccountName: claimx-backup
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            fsGroup: 1001
+          containers:
+            - name: postgres-backup
+              image: REPLACE_ECR_URI/claimx-backup:latest
+              imagePullPolicy: Always
+              command: ["/scripts/postgres-backup.sh"]
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "256Mi"
+                limits:
+                  cpu: "500m"
+                  memory: "1Gi"
+              env:
+                - name: DB_HOST
+                  valueFrom:
+                    secretKeyRef:
+                      name: claimx-secrets
+                      key: DB_HOST
+                - name: DB_PORT
+                  value: "5432"
+                - name: DB_NAME
+                  value: "claimx_db"
+                - name: DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: claimx-secrets
+                      key: DB_USER
+                - name: DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: claimx-secrets
+                      key: DB_PASSWORD
+                - name: S3_BACKUP_BUCKET
+                  valueFrom:
+                    configMapKeyRef:
+                      name: claimx-backend-config
+                      key: S3_BACKUP_BUCKET
+                - name: AWS_REGION
+                  valueFrom:
+                    configMapKeyRef:
+                      name: claimx-backend-config
+                      key: AWS_REGION
+                - name: BACKUP_ENCRYPTION_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: claimx-secrets
+                      key: BACKUP_ENCRYPTION_KEY
+                - name: SNS_ALERT_TOPIC_ARN
+                  valueFrom:
+                    configMapKeyRef:
+                      name: claimx-backend-config
+                      key: SNS_BACKUP_ALERT_TOPIC
+                - name: BACKUP_RETENTION_DAYS_DAILY
+                  value: "7"
+                - name: BACKUP_RETENTION_DAYS_WEEKLY
+                  value: "30"
+                - name: BACKUP_RETENTION_DAYS_MONTHLY
+                  value: "365"
+              volumeMounts:
+                - name: backup-scripts
+                  mountPath: /scripts
+                  readOnly: true
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: false  # pg_dump needs /tmp
+                capabilities:
+                  drop: ["ALL"]
+          volumes:
+            - name: backup-scripts
+              configMap:
+                name: claimx-backup-scripts
+                defaultMode: 0755
+          tolerations:
+            - key: "dedicated"
+              operator: "Equal"
+              value: "backup"
+              effect: "NoSchedule"
+
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup-weekly
+  namespace: claimx
+  labels:
+    app: claimx-backup
+    backup-type: weekly
+    component: data-protection
+spec:
+  schedule: "0 3 * * 0"          # 03:00 UTC every Sunday
+  timeZone: "UTC"
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  successfulJobsHistoryLimit: 5
+  startingDeadlineSeconds: 3600
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 7200  # weekly backups may be larger
+      template:
+        metadata:
+          labels:
+            app: claimx-backup
+            backup-type: weekly
+        spec:
+          serviceAccountName: claimx-backup
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            fsGroup: 1001
+          containers:
+            - name: postgres-backup
+              image: REPLACE_ECR_URI/claimx-backup:latest
+              imagePullPolicy: Always
+              command: ["/scripts/postgres-backup.sh"]
+              resources:
+                requests:
+                  cpu: "200m"
+                  memory: "512Mi"
+                limits:
+                  cpu: "1000m"
+                  memory: "2Gi"
+              envFrom:
+                - secretRef:
+                    name: claimx-secrets
+                - configMapRef:
+                    name: claimx-backend-config
+              env:
+                - name: BACKUP_RETENTION_DAYS_WEEKLY
+                  value: "30"
+              volumeMounts:
+                - name: backup-scripts
+                  mountPath: /scripts
+                  readOnly: true
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+          volumes:
+            - name: backup-scripts
+              configMap:
+                name: claimx-backup-scripts
+                defaultMode: 0755
+
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup-monthly
+  namespace: claimx
+  labels:
+    app: claimx-backup
+    backup-type: monthly
+    component: data-protection
+spec:
+  schedule: "0 4 1 * *"          # 04:00 UTC on the 1st of each month
+  timeZone: "UTC"
+  concurrencyPolicy: Forbid
+  failedJobsHistoryLimit: 3
+  successfulJobsHistoryLimit: 13  # keep 13 months of history
+  startingDeadlineSeconds: 7200
+  jobTemplate:
+    spec:
+      backoffLimit: 1             # monthly: fail fast, alert immediately
+      activeDeadlineSeconds: 14400
+      template:
+        metadata:
+          labels:
+            app: claimx-backup
+            backup-type: monthly
+        spec:
+          serviceAccountName: claimx-backup
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            fsGroup: 1001
+          containers:
+            - name: postgres-backup
+              image: REPLACE_ECR_URI/claimx-backup:latest
+              imagePullPolicy: Always
+              command: ["/scripts/postgres-backup.sh"]
+              resources:
+                requests:
+                  cpu: "500m"
+                  memory: "1Gi"
+                limits:
+                  cpu: "2000m"
+                  memory: "4Gi"
+              envFrom:
+                - secretRef:
+                    name: claimx-secrets
+                - configMapRef:
+                    name: claimx-backend-config
+              env:
+                - name: BACKUP_RETENTION_DAYS_MONTHLY
+                  value: "365"
+              volumeMounts:
+                - name: backup-scripts
+                  mountPath: /scripts
+                  readOnly: true
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+          volumes:
+            - name: backup-scripts
+              configMap:
+                name: claimx-backup-scripts
+                defaultMode: 0755
+
+---
+# RBAC for backup service account
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: claimx-backup
+  namespace: claimx
+  annotations:
+    eks.amazonaws.com/role-arn: "arn:aws:iam::REPLACE_ACCOUNT_ID:role/claimx-backup-role"
+  labels:
+    app: claimx-backup
+
+---
+# Prometheus ServiceMonitor for backup job metrics
+# (alerts when backup hasn't run in 25 hours for daily)
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: claimx-backup-alerts
+  namespace: claimx
+  labels:
+    app: claimx-backup
+    prometheus: kube-prometheus
+spec:
+  groups:
+    - name: claimx.backup
+      interval: 5m
+      rules:
+        - alert: DailyBackupMissed
+          expr: |
+            time() - max(kube_job_status_completion_time{namespace="claimx",job_name=~"postgres-backup-daily.*"}) > 90000
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "Daily backup not completed in 25 hours"
+            description: "Last successful daily backup was {{ $value | humanizeDuration }} ago"
+
+        - alert: BackupJobFailed
+          expr: |
+            kube_job_failed{namespace="claimx",job_name=~"postgres-backup-.*"} > 0
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "Backup CronJob failed"
+            description: "Backup job {{ $labels.job_name }} has failed"

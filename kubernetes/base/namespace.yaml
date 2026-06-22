@@ -1,0 +1,76 @@
+###############################################################################
+# ClaimX Namespace
+#
+# All ClaimX resources live in the 'claimx' namespace. This provides:
+#   - Resource isolation from other workloads in the cluster
+#   - Scoped RBAC (roles apply only within this namespace)
+#   - Scoped NetworkPolicies (restrict pod-to-pod traffic)
+#   - Resource quotas to prevent runaway resource consumption
+#   - LimitRanges to enforce per-container resource floors/ceilings
+###############################################################################
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: claimx
+  labels:
+    app.kubernetes.io/name: claimx
+    app.kubernetes.io/managed-by: kubectl
+    environment: production
+  annotations:
+    # Scheduler hint: prefer to schedule pods from this namespace across AZs
+    scheduler.alpha.kubernetes.io/defaultTolerations: "[]"
+
+---
+###############################################################################
+# ResourceQuota — cluster-level guard against runaway pod creation
+# These limits must be raised if you scale beyond the defaults.
+###############################################################################
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: claimx-resource-quota
+  namespace: claimx
+spec:
+  hard:
+    # Compute
+    requests.cpu: "8"
+    requests.memory: "16Gi"
+    limits.cpu: "16"
+    limits.memory: "32Gi"
+    # Object counts
+    pods: "50"
+    services: "20"
+    persistentvolumeclaims: "10"
+    secrets: "50"
+    configmaps: "30"
+
+---
+###############################################################################
+# LimitRange — default resource requests/limits applied to containers that
+# don't explicitly specify them. Prevents un-limited containers from starving
+# other pods on the same node.
+###############################################################################
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: claimx-limit-range
+  namespace: claimx
+spec:
+  limits:
+    - type: Container
+      default:           # applied when container has no limits specified
+        cpu: "500m"
+        memory: "512Mi"
+      defaultRequest:    # applied when container has no requests specified
+        cpu: "100m"
+        memory: "128Mi"
+      max:               # container cannot request more than this
+        cpu: "2"
+        memory: "4Gi"
+      min:               # container cannot request less than this
+        cpu: "50m"
+        memory: "64Mi"
+    - type: Pod
+      max:
+        cpu: "4"
+        memory: "8Gi"

@@ -1,0 +1,169 @@
+###############################################################################
+# ClaimX — Alertmanager Configuration
+#
+# Routing logic:
+#   critical → PagerDuty (immediate page) + Slack #claimx-critical
+#   warning  → Slack #claimx-ops (no page)
+#   database → DB team Slack channel + PagerDuty if critical
+#   business → Business team Slack channel
+#
+# Inhibition rules prevent alert storms:
+#   If a node is down, suppress all pod-level alerts for that node.
+#   If the backend is down, suppress latency and error rate alerts.
+###############################################################################
+
+global:
+  resolve_timeout: 5m
+  slack_api_url: 'https://hooks.slack.com/services/REPLACE/WITH/YOUR/WEBHOOK'
+  pagerduty_url: 'https://events.pagerduty.com/v2/enqueue'
+  smtp_smarthost: 'email-smtp.ap-south-1.amazonaws.com:587'
+  smtp_from: 'alerts@claimx.yourdomain.com'
+  smtp_auth_username: 'REPLACE_WITH_SES_USER'
+  smtp_auth_password: 'REPLACE_WITH_SES_PASSWORD'
+
+# ── Templates ─────────────────────────────────────────────────────────────────
+templates:
+  - '/etc/alertmanager/templates/*.tmpl'
+
+# ── Route Tree ────────────────────────────────────────────────────────────────
+route:
+  group_by: ['alertname', 'cluster', 'namespace', 'component']
+  group_wait:      30s    # wait 30s before sending first notification in a group
+  group_interval:  5m     # wait 5m before resending an existing group
+  repeat_interval: 4h     # resend if still firing after 4 hours
+
+  receiver: 'slack-ops'   # default receiver
+
+  routes:
+
+    # Critical alerts — immediate page
+    - match:
+        severity: critical
+      receiver: pagerduty-critical
+      routes:
+        - match:
+            component: database
+          receiver: pagerduty-critical
+          continue: true
+        - receiver: slack-critical
+          continue: true
+
+    # Database alerts
+    - match:
+        component: database
+      receiver: slack-database
+      routes:
+        - match:
+            severity: critical
+          receiver: pagerduty-critical
+
+    # Business alerts go to business channel
+    - match:
+        team: business
+      receiver: slack-business
+      group_wait: 5m   # business alerts can wait longer
+
+    # Warning alerts
+    - match:
+        severity: warning
+      receiver: slack-ops
+
+# ── Receivers ─────────────────────────────────────────────────────────────────
+receivers:
+
+  - name: slack-ops
+    slack_configs:
+      - channel: '#claimx-ops'
+        send_resolved: true
+        color: '{{ if eq .Status "firing" }}warning{{ else }}good{{ end }}'
+        title: '{{ .GroupLabels.alertname }} [{{ .Status | toUpper }}]'
+        text: |
+          {{ range .Alerts }}
+          *Alert:* {{ .Annotations.summary }}
+          *Description:* {{ .Annotations.description }}
+          *Severity:* {{ .Labels.severity }}
+          *Component:* {{ .Labels.component }}
+          {{ if .Annotations.runbook_url }}*Runbook:* {{ .Annotations.runbook_url }}{{ end }}
+          {{ end }}
+        fallback: '{{ .GroupLabels.alertname }} - {{ .Status }}'
+        footer: 'ClaimX | {{ .GroupLabels.cluster }}'
+
+  - name: slack-critical
+    slack_configs:
+      - channel: '#claimx-critical'
+        send_resolved: true
+        color: '{{ if eq .Status "firing" }}danger{{ else }}good{{ end }}'
+        title: ':rotating_light: CRITICAL: {{ .GroupLabels.alertname }} [{{ .Status | toUpper }}]'
+        text: |
+          {{ range .Alerts }}
+          *Alert:* {{ .Annotations.summary }}
+          *Description:* {{ .Annotations.description }}
+          *Cluster:* {{ .Labels.cluster }}
+          {{ if .Annotations.runbook_url }}*Runbook:* <{{ .Annotations.runbook_url }}|Open Runbook>{{ end }}
+          {{ if .Annotations.dashboard }}*Dashboard:* <{{ .Annotations.dashboard }}|Open Dashboard>{{ end }}
+          {{ end }}
+
+  - name: slack-database
+    slack_configs:
+      - channel: '#claimx-database'
+        send_resolved: true
+        color: '{{ if eq .Status "firing" }}danger{{ else }}good{{ end }}'
+        title: ':database: DB Alert: {{ .GroupLabels.alertname }}'
+        text: |
+          {{ range .Alerts }}
+          *Alert:* {{ .Annotations.summary }}
+          *Description:* {{ .Annotations.description }}
+          {{ end }}
+
+  - name: slack-business
+    slack_configs:
+      - channel: '#claimx-business-ops'
+        send_resolved: true
+        color: 'warning'
+        title: ':chart_with_upwards_trend: Business Alert: {{ .GroupLabels.alertname }}'
+        text: |
+          {{ range .Alerts }}
+          *Alert:* {{ .Annotations.summary }}
+          *Description:* {{ .Annotations.description }}
+          {{ end }}
+
+  - name: pagerduty-critical
+    pagerduty_configs:
+      - routing_key: 'REPLACE_WITH_PAGERDUTY_ROUTING_KEY'
+        severity: '{{ .GroupLabels.severity }}'
+        description: '{{ .GroupLabels.alertname }}: {{ (index .Alerts 0).Annotations.summary }}'
+        details:
+          cluster: '{{ .GroupLabels.cluster }}'
+          namespace: '{{ .GroupLabels.namespace }}'
+          description: '{{ (index .Alerts 0).Annotations.description }}'
+          runbook: '{{ (index .Alerts 0).Annotations.runbook_url }}'
+        links:
+          - href: '{{ (index .Alerts 0).Annotations.runbook_url }}'
+            text: Runbook
+          - href: '{{ (index .Alerts 0).Annotations.dashboard }}'
+            text: Dashboard
+        send_resolved: true
+
+# ── Inhibition Rules ──────────────────────────────────────────────────────────
+inhibit_rules:
+
+  # If a node is down, suppress pod-level alerts for pods on that node
+  - source_match:
+      alertname: NodeNotReady
+    target_match_re:
+      alertname: ClaimXPodNotReady|ClaimXPodCrashLooping
+    equal: [node]
+
+  # If backend is down, suppress latency/error-rate alerts (they're symptoms)
+  - source_match:
+      alertname: ClaimXBackendDown
+    target_match_re:
+      alertname: ClaimXHighErrorRate|ClaimXHighLatencyP99|ClaimXHighLatencyP50
+    equal: [namespace]
+
+  # If DB is down, suppress connection/query alerts
+  - source_match:
+      alertname: PostgreSQLDown
+    target_match_re:
+      alertname: PostgreSQLHighConnections|PostgreSQLSlowQueries|PostgreSQLDeadlocks
+    equal: [job]

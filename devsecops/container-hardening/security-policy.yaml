@@ -1,0 +1,116 @@
+###############################################################################
+# ClaimX Container Security Policy
+#
+# Enforces CIS Kubernetes Benchmark controls at the pod level.
+# Applied via Kubernetes Pod Security Standards (PSS) — "restricted" profile.
+# Also documents what each control prevents.
+###############################################################################
+
+# ── Namespace-level Pod Security Admission ────────────────────────────────────
+# Apply to the claimx namespace to enforce restricted PSS profile
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: claimx
+  labels:
+    # Enforce: block pods that violate restricted profile
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.28
+    # Audit: log violations but don't block (for visibility)
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: v1.28
+    # Warn: surface warnings in kubectl output
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: v1.28
+
+---
+# ── OPA/Gatekeeper Constraint Templates ──────────────────────────────────────
+# These policies enforce controls beyond what PSS covers.
+# Requires Gatekeeper to be installed: helm install gatekeeper opa/gatekeeper
+
+# Policy: Require specific image registry (ECR only)
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sAllowedRepos
+metadata:
+  name: require-ecr-registry
+spec:
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+    namespaces:
+      - claimx
+  parameters:
+    repos:
+      # Only allow images from our ECR or approved public images
+      - "REPLACE_ACCOUNT_ID.dkr.ecr.ap-south-1.amazonaws.com"
+      - "registry.k8s.io"           # Kubernetes system images
+      - "public.ecr.aws"            # AWS public ECR
+
+---
+# Policy: Require non-latest image tags
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sNoLatestTag
+metadata:
+  name: prohibit-latest-tag
+spec:
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+    namespaces:
+      - claimx
+
+---
+# Policy: Require readiness and liveness probes
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequiredProbes
+metadata:
+  name: require-probes
+spec:
+  match:
+    kinds:
+      - apiGroups: ["apps"]
+        kinds: ["Deployment"]
+    namespaces:
+      - claimx
+  parameters:
+    probes:
+      - readinessProbe
+      - livenessProbe
+    probeTypes:
+      - httpGet
+      - exec
+
+---
+# ── SecurityContext Reference (Applied in deployment manifests) ───────────────
+# Document the security controls applied per container — not a K8s resource,
+# just a reference section for engineers.
+#
+# Required per container in all ClaimX deployments:
+#
+# securityContext:
+#   runAsNonRoot: true              # CIS 5.2.6 — prevent root container
+#   runAsUser: 1001                 # non-root UID
+#   runAsGroup: 1001
+#   allowPrivilegeEscalation: false # CIS 5.2.5 — prevent sudo-like privilege gain
+#   readOnlyRootFilesystem: true    # CIS 5.2.4 — immutable container FS
+#   capabilities:
+#     drop:
+#       - ALL                       # CIS 5.2.7 — drop all Linux capabilities
+#     add: []                       # add only if absolutely required (e.g., NET_BIND for port 443)
+#   seccompProfile:
+#     type: RuntimeDefault          # CIS 5.7.2 — restrict syscalls
+#
+# Required at pod spec level:
+#
+# spec:
+#   securityContext:
+#     runAsNonRoot: true
+#     seccompProfile:
+#       type: RuntimeDefault
+#   automountServiceAccountToken: false  # unless IRSA requires it
+#   hostNetwork: false
+#   hostPID: false
+#   hostIPC: false

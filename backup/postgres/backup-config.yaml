@@ -1,0 +1,122 @@
+###############################################################################
+# ClaimX — Backup Configuration & Retention Policy
+#
+# S3 bucket lifecycle rules enforce hard deletion.
+# DynamoDB TTL provides the application-layer registry.
+# This config is reference documentation for the Terraform S3 lifecycle rules.
+###############################################################################
+
+backup_strategy:
+  rpo_target: "1 hour"     # Recovery Point Objective — max acceptable data loss
+  rto_target: "4 hours"    # Recovery Time Objective — max acceptable downtime
+
+  schedules:
+    daily:
+      cron: "0 2 * * *"         # 02:00 UTC
+      type: "full"              # pg_dump full database export
+      format: "plain SQL"
+      compression: "gzip -9"
+      encryption: "AES-256-CBC"
+      retention: "7 days"
+      storage_class: "STANDARD_IA"
+      s3_prefix: "daily/"
+
+    weekly:
+      cron: "0 3 * * 0"         # 03:00 UTC Sunday
+      type: "full"
+      format: "plain SQL"
+      compression: "gzip -9"
+      encryption: "AES-256-CBC"
+      retention: "30 days"
+      storage_class: "STANDARD_IA"
+      s3_prefix: "weekly/"
+
+    monthly:
+      cron: "0 4 1 * *"         # 04:00 UTC 1st of month
+      type: "full"
+      format: "plain SQL"
+      compression: "gzip -9"
+      encryption: "AES-256-CBC"
+      retention: "365 days"
+      storage_class: "GLACIER"   # cost-optimized long-term storage
+      s3_prefix: "monthly/"
+
+  s3_lifecycle_rules:
+    # These map exactly to Terraform aws_s3_bucket_lifecycle_configuration rules
+    - id: "daily-ia-to-glacier"
+      prefix: "daily/"
+      transitions:
+        - days: 7
+          storage_class: "GLACIER"
+      expiration:
+        days: 30          # hard delete after 30 days (4 weeks + buffer)
+
+    - id: "weekly-to-glacier"
+      prefix: "weekly/"
+      transitions:
+        - days: 14
+          storage_class: "GLACIER"
+      expiration:
+        days: 60          # keep weekly for 60 days (buffer beyond 30-day retention)
+
+    - id: "monthly-glacier-archive"
+      prefix: "monthly/"
+      transitions:
+        - days: 30
+          storage_class: "GLACIER"
+        - days: 90
+          storage_class: "DEEP_ARCHIVE"
+      expiration:
+        days: 400         # insurance regulatory: 1 year + 35 day buffer
+
+    - id: "abort-incomplete-multipart"
+      abort_incomplete_multipart_upload:
+        days_after_initiation: 1
+
+  rds_automated_backups:
+    enabled: true
+    retention_period_days: 7    # RDS built-in automated backups (point-in-time)
+    backup_window: "01:00-02:00"  # UTC — before our pg_dump runs
+    maintenance_window: "sun:05:00-sun:06:00"
+    # This allows PITR for any second within the 7-day window
+    # Combined with WAL archiving this gives sub-1-minute RPO for PITR
+
+  monitoring:
+    dynamodb_registry_table: "claimx-backup-registry"
+    # TTL auto-expires registry entries matching retention policy
+    # Prometheus alert: backup_last_success_timestamp > 25h ago → page on-call
+    alert_slack_channel: "#claimx-ops"
+    alert_pagerduty_severity: "critical"
+
+  restore_verification:
+    weekly_restore_test: true
+    # Every Sunday after the weekly backup:
+    # 1. Restore to claimx-db-restore-test (RDS instance)
+    # 2. Run schema validation queries
+    # 3. Count rows in critical tables (users, claims, documents)
+    # 4. Drop the test instance
+    # Automated via: backup/scripts/verify-restore.sh (separate CronJob)
+    target_instance: "claimx-db-restore-test"
+    success_slack_channel: "#claimx-backup-verification"
+
+  encryption:
+    algorithm: "AES-256-CBC"
+    key_source: "AWS KMS"
+    # Master key stored in KMS, backed up as Vault secret
+    # Key rotation: annually
+    kms_key_alias: "alias/claimx-backup-key"
+    vault_path: "secret/claimx/production/backup-encryption-key"
+
+  security:
+    s3_bucket_versioning: true
+    s3_object_lock: false       # versioning provides sufficient protection
+    s3_public_access_block: true
+    s3_server_side_encryption: "aws:kms"
+    iam_role: "claimx-backup-role"
+    # Role allows only:
+    # - s3:PutObject to backup bucket
+    # - s3:GetObject from backup bucket
+    # - kms:Decrypt / kms:GenerateDataKey
+    # - dynamodb:PutItem to registry table
+    # - sns:Publish to alert topic
+    cross_account_replication: false   # enable for multi-account DR

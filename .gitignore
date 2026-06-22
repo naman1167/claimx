@@ -1,0 +1,61 @@
+# ─── Python ──────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+.env
+.env.*
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+htmlcov/
+.coverage
+
+# ─── Node ────────────────────────────────────────────
+node_modules/
+dist/
+.cache/
+.vite/
+*.tsbuildinfo
+
+# ─── Docker volumes (local data) ─────────────────────
+postgres_data/
+elasticsearch_data/
+grafana_data/
+prometheus_data/
+vault_data/
+jenkins_data/
+
+# ─── Uploads (user content — not in git) ─────────────
+backend/uploads/documents/
+backend/uploads/temp/
+
+# ─── Secrets & Credentials ───────────────────────────
+*.pem
+*.key
+*.crt
+terraform.tfstate
+terraform.tfstate.backup
+.terraform/
+*.tfvars
+
+# ─── IDE ─────────────────────────────────────────────
+.idea/
+.vscode/
+*.sublime-*
+
+# ─── OS ──────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# ─── Logs & Reports ─────────────────────────────────
+*.log
+gitleaks-report.json
+trivy-report.json
+
+# ─── Gemini/Antigravity ─────────────────────────────
+.gemini/
+.antigravityignore

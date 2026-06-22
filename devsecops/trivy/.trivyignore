@@ -1,0 +1,15 @@
+# Trivy CVE Ignore List
+#
+# Format: CVE-ID [expiry-YYYY-MM-DD] # justification
+#
+# IMPORTANT: Every entry here requires justification.
+# Review and remove entries when the fix becomes available.
+# Entries without expiry dates will be reviewed quarterly.
+
+# -- Example entries (uncomment and update when needed) --
+
+# CVE-2023-XXXXX 2024-06-01 # Python 3.11 stdlib issue — no fix available,
+#   attack vector requires network access which is blocked by NetworkPolicy.
+
+# CVE-2024-XXXXX # Alpine base image issue — upstream patch pending,
+#   mitigated by readOnlyRootFilesystem + non-root user.

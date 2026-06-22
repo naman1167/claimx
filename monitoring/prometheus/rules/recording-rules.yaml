@@ -1,0 +1,86 @@
+###############################################################################
+# ClaimX — Prometheus Recording Rules
+#
+# Recording rules pre-compute expensive queries and store the result as
+# a new time series. This dramatically reduces Grafana dashboard load time
+# and ensures alerting queries complete within the scrape interval.
+#
+# Naming convention: <namespace>:<metric>:<aggregation>
+###############################################################################
+
+groups:
+
+  - name: claimx.recording.api
+    interval: 30s
+    rules:
+
+      # Total request rate across all backend pods
+      - record: claimx:http_requests:rate5m
+        expr: sum(rate(http_requests_total{job="claimx-backend"}[5m])) by (handler, method, status)
+
+      # Error rate percentage
+      - record: claimx:http_error_rate:rate5m
+        expr: |
+          (
+            sum(rate(http_requests_total{job="claimx-backend",status=~"5.."}[5m]))
+            /
+            sum(rate(http_requests_total{job="claimx-backend"}[5m]))
+          ) * 100
+
+      # P50 latency
+      - record: claimx:http_request_duration:p50
+        expr: |
+          histogram_quantile(0.50,
+            sum(rate(http_request_duration_seconds_bucket{job="claimx-backend"}[5m])) by (le, handler)
+          )
+
+      # P95 latency
+      - record: claimx:http_request_duration:p95
+        expr: |
+          histogram_quantile(0.95,
+            sum(rate(http_request_duration_seconds_bucket{job="claimx-backend"}[5m])) by (le, handler)
+          )
+
+      # P99 latency
+      - record: claimx:http_request_duration:p99
+        expr: |
+          histogram_quantile(0.99,
+            sum(rate(http_request_duration_seconds_bucket{job="claimx-backend"}[5m])) by (le, handler)
+          )
+
+  - name: claimx.recording.kubernetes
+    interval: 60s
+    rules:
+
+      # Pod CPU usage by deployment
+      - record: claimx:pod_cpu_usage:sum
+        expr: |
+          sum(
+            rate(container_cpu_usage_seconds_total{namespace="claimx", container!=""}[5m])
+          ) by (pod, container)
+
+      # Pod memory usage
+      - record: claimx:pod_memory_usage:sum
+        expr: |
+          sum(
+            container_memory_working_set_bytes{namespace="claimx", container!=""}
+          ) by (pod, container)
+
+      # Pod restart rate
+      - record: claimx:pod_restarts:rate15m
+        expr: |
+          sum(rate(kube_pod_container_status_restarts_total{namespace="claimx"}[15m])) by (pod, container)
+
+  - name: claimx.recording.database
+    interval: 60s
+    rules:
+
+      - record: claimx:postgres_connections:ratio
+        expr: |
+          sum(pg_stat_activity_count{datname="claimx_db"}) /
+          pg_settings_max_connections
+
+      - record: claimx:postgres_tps:rate5m
+        expr: |
+          sum(rate(pg_stat_database_xact_commit{datname="claimx_db"}[5m])) +
+          sum(rate(pg_stat_database_xact_rollback{datname="claimx_db"}[5m]))

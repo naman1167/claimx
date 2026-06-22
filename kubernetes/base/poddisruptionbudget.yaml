@@ -1,0 +1,52 @@
+###############################################################################
+# Pod Disruption Budgets (PDB)
+#
+# PDBs protect application availability during VOLUNTARY disruptions:
+#   - kubectl drain (node maintenance)
+#   - Cluster Autoscaler node scale-down
+#   - Rolling node group updates in EKS
+#   - kubectl delete pod (accidental)
+#
+# A PDB says: "Even during disruption, keep at least N pods running."
+# Kubernetes refuses to evict pods if doing so would violate the PDB.
+#
+# NOTE: PDBs do NOT protect against INVOLUNTARY disruptions:
+#   - Node hardware failure (crash)
+#   - Out-of-memory kill
+#   - Node network partition
+# For those, rely on Deployments with replica counts ≥ 2.
+###############################################################################
+
+# ── Backend PDB ───────────────────────────────────────────────────────────────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: claimx-backend-pdb
+  namespace: claimx
+  labels:
+    app.kubernetes.io/name: claimx
+    app.kubernetes.io/component: backend
+spec:
+  # Keep at least 1 backend pod running during any voluntary disruption.
+  # With 2 replicas: 1 can be evicted at a time → zero downtime maintenance.
+  # With 4 replicas: 3 must stay up → 1 can be evicted → still serving traffic.
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: claimx-backend
+
+---
+# ── Frontend PDB ──────────────────────────────────────────────────────────────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: claimx-frontend-pdb
+  namespace: claimx
+  labels:
+    app.kubernetes.io/name: claimx
+    app.kubernetes.io/component: frontend
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: claimx-frontend
